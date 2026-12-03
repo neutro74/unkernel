@@ -101,6 +101,8 @@ export interface NetSpec extends SpecCommon {
 		| { kind: "direct" }
 		| {
 			kind: "wisp"; servers: string | string[]; headers?: Record<string, string>;
+			/** WispBackendOptions.carried: servers also dialed through a module's CarriedWebSocket. */
+			carried?: { module: string; servers: string[]; relay: Record<string, string> };
 			/** Plain HTTP to these host names is answered with fetch() from these base URLs (net-fetch.ts fetchRoutes()). */
 			routes?: Record<string, string>;
 		};
@@ -185,7 +187,7 @@ export const coreDevices: DeviceRegistry = {
 	},
 	backends: {
 		wisp: (spec: Extract<NetBackendSpec, { kind: "wisp" }>, ctx: DeviceContext) =>
-			wispBackend(spec.servers, { headers: spec.headers, log: ctx.log }),
+			wispBackend(spec.servers, { headers: spec.headers, carried: spec.carried, log: ctx.log }),
 	},
 };
 

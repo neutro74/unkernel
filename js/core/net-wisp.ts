@@ -51,6 +51,15 @@ export interface WispBackendOptions {
 	 * that stall real ones). Default: the global WebSocket.
 	 */
 	WebSocket?: typeof WebSocket;
+	/**
+	 * Servers to dial through a WebSocket stand-in loaded from a module (its
+	 * `CarriedWebSocket` export, constructed as (url, protocols, relay)), at
+	 * the same time as `servers`: the first to finish the handshake wins, so
+	 * a network that stalls WebSockets falls back to the stand-in (e.g. one
+	 * carried over HTTPS requests) and one that does not keeps the real one.
+	 * A spec can carry this, so it works in a kernel worker too.
+	 */
+	carried?: { module: string; servers: string[]; relay: Record<string, string> };
 }
 
 /** Browsers (window or worker) cannot set WebSocket handshake headers. */
@@ -127,13 +136,28 @@ export function wispBackend(url: string | readonly string[], opts: WispBackendOp
 
 	// With several URLs, all are tried at once and the first to complete the
 	// handshake (the stream 0 CONTINUE) wins; the others are closed.
+	let Carried: (new (url: string, protocols: string | string[] | undefined, relay: Record<string, string>) => WebSocket) | null = null;
 	function connectWs(): Promise<WebSocket> {
 		if (ready) return ready;
+		if (opts.carried && !Carried) {
+			ready = import(/* @vite-ignore */ opts.carried.module).then((m) => {
+				Carried = m.CarriedWebSocket;
+				ready = null;
+				return connectWs();
+			}, (e) => {
+				log(`[net] wisp: the carrier module did not load (${(e as Error)?.message ?? e}); WebSockets only`);
+				opts = { ...opts, carried: undefined };
+				ready = null;
+				return connectWs();
+			});
+			return ready;
+		}
 		if (performance.now() - failedAt < RETRY_MS) return Promise.reject(new Error("wisp server unavailable"));
 		ready = new Promise<WebSocket>((resolve, reject) => {
 			const t0 = performance.now();
 			const sockets: WebSocket[] = (connecting = []);
-			let settled = false, pending = urls.length;
+			const dials: [string, boolean][] = [...urls.map((u): [string, boolean] => [u, false]), ...(Carried && opts.carried ? opts.carried.servers.map((u): [string, boolean] => [u, true]) : [])];
+			let settled = false, pending = dials.length;
 			const fail = () => {
 				if (settled) return;
 				settled = true;
@@ -145,9 +169,9 @@ export function wispBackend(url: string | readonly string[], opts: WispBackendOp
 				reject(new Error("wisp server unavailable"));
 			};
 			const timer = setTimeout(fail, HANDSHAKE_TIMEOUT_MS);
-			for (const u of urls) {
+			for (const [u, carried] of dials) {
 				let s: WebSocket;
-				try { s = new (opts.WebSocket ?? WebSocket)(u, wsInit); } catch { if (--pending === 0) fail(); continue; }
+				try { s = carried ? new Carried!(u, undefined, opts.carried!.relay) : new (opts.WebSocket ?? WebSocket)(u, wsInit); } catch { if (--pending === 0) fail(); continue; }
 				sockets.push(s);
 				s.binaryType = "arraybuffer";
 				s.onerror = () => {};

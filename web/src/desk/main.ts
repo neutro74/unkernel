@@ -4,13 +4,17 @@
 // several CPUs where the page is cross-origin isolated), takes wland's
 // relay on vsock (the guest's Wayland apps), and runs the desktop
 // (desktop.ts) in one canvas. URL options: ?cpus=N, ?mem=MiB, ?distro=NAME,
-// ?wisp=URL (the network's relay).
+// ?wisp=URL (the network's relay), ?data=0 (no saved disk). Opened by Veil:
+// #relay=WSS-URL&key=KEY&carrier=MODULE-URL (its relay, with the HTTPS
+// carrier raced against the WebSocket; in the hash, so never sent anywhere).
 import "@fontsource-variable/geist";
 import { distros, kernelSmpUrl, kernelUrl } from "virtual:unkernel-kernel";
 import { createEngine, createStreamLink, type Engine } from "wland/engine";
 import wasmUrl from "wland/wland.wasm?url";
 import { createKernel, type KernelHandle } from "../sdk.ts";
-import { browserNetSpec } from "../net.ts";
+import { dataSizeCap } from "../config.ts";
+import { acquireDiskLock } from "../data.ts";
+import type { DiskSpec, NetSpec } from "../sdk.ts";
 import { gpuSource, handleSource } from "../wayland/buffers.ts";
 import { WAYLAND_PORT } from "../wayland.ts";
 import { launch, listApps, loadIcons } from "./apps.ts";
@@ -53,19 +57,55 @@ const name = params.get("distro") ?? "veil";
 const distro = distros.find((d: { name: string }) => d.name === name) ?? distros.find((d: { name: string }) => d.name === "debian");
 if (!distro) throw new Error(`no ${name} image in this build`);
 
+// Memory: Linux fills what it gets with file cache in time, so it is sized to the device
+// (navigator.deviceMemory, which reports at most 8): 4 GiB from 8 GB up, 3 GiB on 4 GB.
+const devMem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+const memMiB = Number(params.get("mem")) || (!devMem || devMem >= 8 ? 4096 : devMem >= 4 ? 3072 : 1536);
+
+// The saved disk: the root's changes (installed apps, files, settings) in this browser's OPFS,
+// as large as the site's storage quota allows, up to 64 GiB; it takes only what is written.
+const disks: DiskSpec[] = [];
+if (params.get("data") !== "0" && typeof navigator.storage?.getDirectory === "function") {
+	const lock = await acquireDiskLock("veil");
+	if (lock.held) {
+		void navigator.storage.persist?.();
+		const est = await navigator.storage.estimate?.().catch(() => undefined);
+		const gib = Math.min(64, dataSizeCap(est));
+		disks.push({ kind: "data", template: "bundled", mode: "persistent", backend: "opfs", name: "veil", size: gib * 1073741824, optional: true } as DiskSpec);
+	} else log("[desk] another tab has Veil Linux open: this one keeps its changes in memory");
+}
+
+// The network: Veil's relay when Veil opens it (the WebSocket and the HTTPS carrier raced), else ?wisp=.
+const hash = new URLSearchParams(location.hash.slice(1));
+const relay = hash.get("relay");
+const carrier = hash.get("carrier");
+// Veil's transport setting: auto (both raced), ws (WebSocket only) or https (the carrier only).
+const transport = hash.get("transport") ?? "auto";
+const net: NetSpec | undefined = params.get("net") === "0" ? undefined : {
+	kind: "net",
+	backend: {
+		kind: "wisp",
+		servers: relay ? (transport === "https" && carrier ? [] : [relay]) : params.getAll("wisp").length ? params.getAll("wisp") : (await import("../net.ts")).DEFAULT_WISP_SERVERS.slice(),
+		...(relay && carrier && transport !== "ws" ? { carried: { module: carrier, servers: [relay], relay: { wisp: relay, key: hash.get("key") ?? "" } } } : {}),
+	},
+};
+if (location.hash) history.replaceState(null, "", location.pathname + location.search);
+
 say("Starting Veil Linux…");
 vm = await createKernel({
 	kernel: cpus > 1 ? kernelSmpUrl! : kernelUrl,
 	cpus: cpus > 1 ? cpus : undefined,
 	worker: true,
 	distro: new URL(distro.url, location.href).href,
-	memoryMiB: Number(params.get("mem")) || 2048,
+	memoryMiB: memMiB,
+	memoryFallbackMiB: [3072, 2048, 1024].filter((m) => m < memMiB),
+	disks,
 	cmdline: "console=hvc0 rdinit=/init kw.wayland=1",
 	vsock: true,
 	gl: true,
 	gpu: true,
 	shm: true,
-	net: browserNetSpec({ enabled: params.get("net") !== "0", servers: params.getAll("wisp").length ? params.getAll("wisp") : null, routes: {} }),
+	net,
 	log,
 	onOutput: () => {},
 });

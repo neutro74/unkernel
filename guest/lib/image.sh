@@ -93,6 +93,11 @@ distro_out="$(realpath -m "${KW_DISTRO_OUT:-$build/distro}")"
 # distro_report FILE: raw size and what it takes to download compressed.
 distro_report() {
 	local f=$1 gz zs
+	# The compressed sizes take minutes for a large image: KW_DISTRO_REPORT=1 asks for them.
+	if [ "${KW_DISTRO_REPORT:-0}" != 1 ]; then
+		awk -v n="${f##*/}" -v r="$(stat -c %s "$f")" 'BEGIN { printf "  %-14s raw %7.1f MiB\n", n, r / 1048576 }'
+		return
+	fi
 	gz=$(gzip -9n < "$f" | wc -c)
 	zs=$(zstd -19 -T0 -q -c "$f" | wc -c)
 	awk -v n="${f##*/}" -v r="$(stat -c %s "$f")" -v g="$gz" -v z="$zs" -v a="$(du -B1 "$f" | cut -f1)" \
