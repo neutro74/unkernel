@@ -45,6 +45,12 @@ export interface WispBackendOptions {
 	 * the server.
 	 */
 	lookup?: (name: string) => Promise<string[]>;
+	/**
+	 * The WebSocket class to connect with, for a transport of your own that
+	 * looks like one (e.g. a WebSocket carried over HTTPS requests on networks
+	 * that stall real ones). Default: the global WebSocket.
+	 */
+	WebSocket?: typeof WebSocket;
 }
 
 /** Browsers (window or worker) cannot set WebSocket handshake headers. */
@@ -141,7 +147,7 @@ export function wispBackend(url: string | readonly string[], opts: WispBackendOp
 			const timer = setTimeout(fail, HANDSHAKE_TIMEOUT_MS);
 			for (const u of urls) {
 				let s: WebSocket;
-				try { s = new WebSocket(u, wsInit); } catch { if (--pending === 0) fail(); continue; }
+				try { s = new (opts.WebSocket ?? WebSocket)(u, wsInit); } catch { if (--pending === 0) fail(); continue; }
 				sockets.push(s);
 				s.binaryType = "arraybuffer";
 				s.onerror = () => {};
