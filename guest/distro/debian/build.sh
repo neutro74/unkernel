@@ -275,6 +275,14 @@ DEBIAN_PACKAGES="curl wget ca-certificates unzip procps less vim-tiny xz-utils z
 #    files root:root, their modes and the upstream epoch, so a rebuild is
 #    identical.
 mktree_opts=(--keep-mtime var/lib/apt/lists)
+# The package install on the host (below) where it can be: arm64 programs
+# run through binfmt_misc (qemu-user-static) and user namespaces with
+# subordinate ids (unshare --map-auto) are there.
+hostns() { unshare --user --map-root-user --map-auto --mount --pid --fork --kill-child "$@"; }
+host_install() {
+	[ "${KW_DEBIAN_INSTALL:-auto}" != vm ] && [ -r /proc/sys/fs/binfmt_misc/qemu-aarch64 ] &&
+		grep -qx enabled /proc/sys/fs/binfmt_misc/qemu-aarch64 && hostns true 2>/dev/null
+}
 kernel="$base_bundle"
 gen=$image-aptgen
 genimage() { (KW_DISTRO_FORMATS=erofs KW_EROFS_COMPRESS=none KW_DISTRO_HINT=0 distro_images "$gen" "$stage" "$DEBIAN_TARBALL" "debian-$DEBIAN_VERSION" "${mktree_opts[@]}") >/dev/null; }
@@ -323,6 +331,43 @@ else
 		n=$((n + 1))
 	done < "$distro_out/$gen.uris"
 	echo "debian: installing $DEBIAN_PACKAGES ($n packages) in the image" >&2
+	if host_install; then
+		# On the host: a copy of the tree (reflinked where the filesystem can) in
+		# a user namespace (no root needed), its programs run by QEMU's arm64
+		# emulator through binfmt_misc, on every core. What the install wrote
+		# (changed after a stamp) and what it removed come out as from the
+		# guest's upper layer below. KW_DEBIAN_INSTALL=vm installs in the guest.
+		w="$distro_out/$gen.host"
+		hostns rm -rf "$w"
+		mkdir -p "$w"
+		echo "debian: (on the host, through qemu-aarch64)" >&2
+		cat > "$w/install.sh" <<-EOF
+			set -e
+			apt-get install -y -q --no-download --no-install-recommends -o Dpkg::Options::=--force-confold -o Dir::Cache::Archives=/kw-debs/ $DEBIAN_PACKAGES
+			[ "\$(dpkg-query -W -f '\${db:Status-Abbrev}\n' $DEBIAN_PACKAGES | sort -u)" = 'ii ' ]
+			update-rc.d sudo disable
+		EOF
+		hostns bash -c '
+			set -e
+			w=$1 stage=$2 out=$3 gone=$4
+			cp -a --reflink=auto "$stage" "$w/m"
+			mount -t proc proc "$w/m/proc"
+			mount --rbind /dev "$w/m/dev"
+			mount -t tmpfs tmpfs "$w/m/tmp"
+			touch "$w/stamp"
+			chroot "$w/m" /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 DEBIAN_FRONTEND=noninteractive HOME=/root \
+				sh -s < "$w/install.sh" > "$w/log" 2>&1 || { tail -40 "$w/log"; exit 1; }
+			umount "$w/m/tmp" "$w/m/proc"
+			umount -R "$w/m/dev"
+			comm -23 <(cd "$stage" && find . -mindepth 1 | sort) <(cd "$w/m" && find . -mindepth 1 | sort) > "$gone"
+			cd "$w/m"
+			find . -mindepth 1 -cnewer "$w/stamp" ! -path "./var/log/*" ! -path ./var/cache/ldconfig/aux-cache \
+				! -path ./var/lib/dbus/machine-id ! -path "./var/cache/apt/*" ! -path "./kw-debs*" ! -path "./tmp/*" | sort > "$w/list"
+			tar -cf "$out" --no-recursion --numeric-owner -T "$w/list"
+		' _ "$w" "$stage" "$distro_out/$gen.pkgs.tar" "$distro_out/$gen.gone" ||
+			{ echo "debian: installing $DEBIAN_PACKAGES on the host failed" >&2; exit 1; }
+		hostns rm -rf "$w"
+	else
 	genimage
 	# The installed files and their tar are kept in the guest's memory, unless
 	# the flavor asks for a build disk (flavor_build_disk, a size for truncate:
@@ -340,7 +385,7 @@ else
 		set -e
 		[ -d $u ]
 		touch /tmp/kw-stamp
-		apt-get install -y -q --no-download --no-install-recommends -o Dir::Cache::Archives=/kw-debs/ \
+		apt-get install -y -q --no-download --no-install-recommends -o Dpkg::Options::=--force-confold -o Dir::Cache::Archives=/kw-debs/ \
 			$DEBIAN_PACKAGES > /tmp/kw-log 2>&1 ||
 			{ cat /tmp/kw-log; exit 1; }
 		[ \"\$(dpkg-query -W -f '\${db:Status-Abbrev}\n' $DEBIAN_PACKAGES | sort -u)\" = 'ii ' ]
@@ -355,6 +400,7 @@ else
 		debugfs -R "dump /kw-pkgs.tar $distro_out/$gen.pkgs.tar" "$distro_out/$gen.data" 2>/dev/null
 		[ -s "$distro_out/$gen.pkgs.tar" ] || { echo "debian: no kw-pkgs.tar on the build disk" >&2; exit 1; }
 		rm -f "$distro_out/$gen.data"
+	fi
 	fi
 	rm -rf "$archives"
 	while read -r p; do rm -rf "${stage:?}/${p#./}"; done < "$distro_out/$gen.gone"
