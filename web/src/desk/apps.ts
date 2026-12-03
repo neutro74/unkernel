@@ -18,6 +18,43 @@ export interface App {
 	keywords: string;
 }
 
+/** The desktop's user: the image's account, whatever it is named (renameUser). */
+export const UID = 1000;
+
+const RESERVED = new Set(["root", "daemon", "bin", "sys", "sync", "games", "man", "lp", "mail", "news", "uucp", "proxy", "www-data", "backup", "list", "irc", "nobody", "messagebus", "sudo", "admin", "staff", "users", "adm", "tty", "disk", "kmem", "dialout", "audio", "video", "plugdev", "netdev", "input", "render", "shadow", "utmp", "operator", "src", "_apt"]);
+
+/** A Veil username as a Linux account name: lowercase letters, digits, - and _, starting with a letter, at most 32. */
+export function linuxName(name: string): string {
+	let n = name.toLowerCase().replace(/[^a-z0-9_-]+/g, "").slice(0, 32);
+	if (!n) return "";
+	if (!/^[a-z_]/.test(n)) n = ("u" + n).slice(0, 32);
+	if (RESERVED.has(n) || n.startsWith("systemd")) n = (n + "1").slice(0, 32);
+	return n;
+}
+
+// Done in the account files themselves: usermod refuses while the account has processes (the
+// Wayland relay, the login shell), and the uid stays, so they carry on.
+const RENAME_SH = `set -e
+new=$1 full=$2
+old=$(getent passwd 1000 | cut -d: -f1)
+[ -n "$old" ]
+if [ "$old" != "$new" ]; then
+	! getent passwd "$new" >/dev/null || { echo "$new is taken" >&2; exit 3; }
+	sed -i -e "s|^$old:|$new:|" -e "s|:/home/$old:|:/home/$new:|" /etc/passwd
+	for f in /etc/shadow /etc/group /etc/gshadow; do
+		[ -f "$f" ] && sed -i -E -e "s/^$old:/$new:/" -e "s/([:,])$old(,|\\$)/\\1$new\\2/g" "$f"
+	done
+	for f in /etc/sudoers.d/*; do [ -f "$f" ] && sed -i "s/^$old\\([[:space:]]\\)/$new\\1/" "$f"; done
+	[ ! -d "/home/$old" ] || [ -e "/home/$new" ] || mv "/home/$old" "/home/$new"
+fi
+[ -z "$full" ] || usermod -c "$full" "$new" 2>/dev/null || :`;
+
+/** Names the desktop's account (uid 1000) `name`, its home moved with it, and sets its full name; nothing when it already is. */
+export async function renameUser(vm: KernelHandle, name: string, full: string): Promise<void> {
+	const r = await vm.exec("sh", ["-c", RENAME_SH, "sh", name, full], { user: 0 });
+	if (r.exitCode) throw new Error(String(r.stderr).trim() || `exit ${r.exitCode}`);
+}
+
 export const CATEGORIES: [string, string[]][] = [
 	["Internet", ["Network", "WebBrowser", "Email", "Chat"]],
 	["Development", ["Development", "IDE", "Programming"]],
@@ -69,7 +106,7 @@ function parse(out: string): App[] {
 }
 
 export async function listApps(vm: KernelHandle): Promise<App[]> {
-	const r = await vm.exec("sh", ["-c", LIST_SH]);
+	const r = await vm.exec("sh", ["-c", LIST_SH], { user: UID });
 	return parse(String(r.stdout));
 }
 
@@ -89,7 +126,7 @@ done`;
 export async function loadIcons(vm: KernelHandle, names: string[], size: number): Promise<Map<string, ImageBitmap | null>> {
 	const out = new Map<string, ImageBitmap | null>(names.map((n) => [n, null]));
 	if (!names.length) return out;
-	const r = await vm.exec("sh", ["-c", ICON_SH, "sh", ...names]);
+	const r = await vm.exec("sh", ["-c", ICON_SH, "sh", ...names], { user: UID });
 	const lines = String(r.stdout).split("\n");
 	await Promise.all(lines.map(async (line, i) => {
 		if (!line.startsWith("@@ICON ")) return;
@@ -114,7 +151,7 @@ const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 /** Starts an app in the guest's Wayland session, detached; terminal apps in foot. */
 export async function launch(vm: KernelHandle, cmd: string, terminal = false): Promise<void> {
 	const run = terminal ? `foot -e sh -c ${q(cmd)}` : cmd;
-	await vm.exec("sh", ["-lc", `setsid -f sh -c ${q(run)} >/dev/null 2>&1 </dev/null`]);
+	await vm.exec("sh", ["-lc", `setsid -f sh -c ${q(run)} >/dev/null 2>&1 </dev/null`], { user: UID });
 }
 
 /** Does this app own a window with this app id (Wayland's app id is usually the .desktop file's name)? */

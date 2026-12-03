@@ -6,7 +6,12 @@
 // (desktop.ts) in one canvas. URL options: ?cpus=N, ?mem=MiB, ?distro=NAME,
 // ?wisp=URL (the network's relay), ?data=0 (no saved disk). Opened by Veil:
 // #relay=WSS-URL&key=KEY&carrier=MODULE-URL (its relay, with the HTTPS
-// carrier raced against the WebSocket; in the hash, so never sent anywhere).
+// carrier raced against the WebSocket; in the hash, so never sent anywhere),
+// &user=USERNAME&name=DISPLAY-NAME (the account in Linux is named after it),
+// &image=URL (the folder its disk images are served from), &mode=cli (a
+// terminal only: its own saved disk, no desktop). Every machine mounts the
+// shared folder (shared-fs.ts) at ~/Shared. It tells the
+// page that framed it {veilVm: "ready" | "off" | "error", detail?}.
 import "@fontsource-variable/geist";
 import { distros, kernelSmpUrl, kernelUrl } from "virtual:unkernel-kernel";
 import { createEngine, createStreamLink, type Engine } from "wland/engine";
@@ -17,24 +22,30 @@ import { acquireDiskLock } from "../data.ts";
 import type { DiskSpec, NetSpec } from "../sdk.ts";
 import { gpuSource, handleSource } from "../wayland/buffers.ts";
 import { WAYLAND_PORT } from "../wayland.ts";
-import { launch, listApps, loadIcons } from "./apps.ts";
+import { launch, linuxName, listApps, loadIcons, renameUser } from "./apps.ts";
 import { Desktop } from "./desktop.ts";
 import { Renderer } from "./gl.ts";
+import { Store, STORE_APP, storeIcon } from "./store.ts";
+import { sharedFs } from "./shared-fs.ts";
 
 const params = new URLSearchParams(location.search);
+const hash = new URLSearchParams(location.hash.slice(1));
 const canvas = document.getElementById("screen") as HTMLCanvasElement;
 const status = document.getElementById("status")!;
 const log = (line: string) => { console.log(line); };
 const say = (s: string) => { status.textContent = s; };
+const tell = (state: string, detail?: string, image?: Blob) => { if (parent !== window) parent.postMessage({ veilVm: state, detail, image }, location.origin); };
 
 const r = new Renderer(canvas);
 let vm: KernelHandle | null = null;
 const desk = new Desktop(r, canvas, {
 	launch: (app) => { if (vm) void launch(vm, app.exec, app.terminal).catch((e) => log(`launch ${app.id}: ${e}`)); },
 	run: (cmd, terminal) => { if (vm) void launch(vm, cmd, terminal).catch((e) => log(`run: ${e}`)); },
-	power: (what) => { if (what === "restart") location.reload(); else { void vm?.stop?.(); say("Veil Linux is off. Reload the page to start it again."); status.hidden = false; } },
+	power: (what) => { if (what === "restart") location.reload(); else { void vm?.stop?.(); say("Veil Linux is off. Reload the page to start it again."); status.hidden = false; tell("off"); } },
 	log,
 });
+const cli = (hash.get("mode") ?? params.get("mode")) === "cli";
+desk.kiosk = cli;
 await document.fonts.load('500 13px "Geist Variable"').catch(() => {});
 desk.resize();
 canvas.focus();
@@ -50,33 +61,51 @@ const loop = (t: number) => {
 };
 requestAnimationFrame(loop);
 
+// A picture of the screen for the page that framed it (its machine's card), 640 px wide. Drawn on the spot and
+// taken in the same task (the canvas keeps no drawing buffer), as a hidden frame gets no animation frames.
+addEventListener("message", (e) => { if (e.source === parent && e.origin === location.origin && e.data?.veilVmShot) void shot(); });
+async function shot(): Promise<void> {
+	desk.redraw();
+	desk.render(performance.now());
+	const bmp = await createImageBitmap(canvas);
+	const w = 640, h = Math.round((640 * bmp.height) / bmp.width);
+	const c = new OffscreenCanvas(w, h);
+	c.getContext("2d")!.drawImage(bmp, 0, 0, w, h);
+	bmp.close();
+	tell("shot", undefined, await c.convertToBlob({ type: "image/webp", quality: 0.82 }));
+}
+
 const hw = navigator.hardwareConcurrency || 2;
 const isolated = globalThis.crossOriginIsolated === true;
 const cpus = Number(params.get("cpus")) || (isolated && kernelSmpUrl ? Math.min(4, Math.max(1, hw >> 2)) : 1);
 const name = params.get("distro") ?? "veil";
 const distro = distros.find((d: { name: string }) => d.name === name) ?? distros.find((d: { name: string }) => d.name === "debian");
-if (!distro) throw new Error(`no ${name} image in this build`);
+if (!distro) { tell("error", `no ${name} image in this build`); throw new Error(`no ${name} image in this build`); }
+const imageBase = hash.get("image");
+const distroUrl = imageBase ? new URL(distro.url.split("/").pop()!, imageBase).href : new URL(distro.url, location.href).href;
 
 // Memory: Linux fills what it gets with file cache in time, so it is sized to the device
 // (navigator.deviceMemory, which reports at most 8): 4 GiB from 8 GB up, 3 GiB on 4 GB.
 const devMem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
-const memMiB = Number(params.get("mem")) || (!devMem || devMem >= 8 ? 4096 : devMem >= 4 ? 3072 : 1536);
+const memMiB = Number(params.get("mem")) || Math.min(cli ? 2048 : 4096, !devMem || devMem >= 8 ? 4096 : devMem >= 4 ? 3072 : 1536);
+const diskName = cli ? "veil-cli" : "veil";
 
 // The saved disk: the root's changes (installed apps, files, settings) in this browser's OPFS,
 // as large as the site's storage quota allows, up to 64 GiB; it takes only what is written.
 const disks: DiskSpec[] = [];
-if (params.get("data") !== "0" && typeof navigator.storage?.getDirectory === "function") {
-	const lock = await acquireDiskLock("veil");
+// Without isolation (no shared memory) the kernel runs on the page's thread, where OPFS's disk can't: IndexedDB's then.
+const backend = isolated && typeof navigator.storage?.getDirectory === "function" ? "opfs" : "idb";
+if (params.get("data") !== "0" && typeof indexedDB !== "undefined") {
+	const lock = await acquireDiskLock(diskName);
 	if (lock.held) {
 		void navigator.storage.persist?.();
 		const est = await navigator.storage.estimate?.().catch(() => undefined);
 		const gib = Math.min(64, dataSizeCap(est));
-		disks.push({ kind: "data", template: "bundled", mode: "persistent", backend: "opfs", name: "veil", size: gib * 1073741824, optional: true } as DiskSpec);
+		disks.push({ kind: "data", template: "bundled", mode: "persistent", backend, name: diskName, size: gib * 1073741824, optional: true } as DiskSpec);
 	} else log("[desk] another tab has Veil Linux open: this one keeps its changes in memory");
 }
 
 // The network: Veil's relay when Veil opens it (the WebSocket and the HTTPS carrier raced), else ?wisp=.
-const hash = new URLSearchParams(location.hash.slice(1));
 const relay = hash.get("relay");
 const carrier = hash.get("carrier");
 // Veil's transport setting: auto (both raced), ws (WebSocket only) or https (the carrier only).
@@ -91,19 +120,28 @@ const net: NetSpec | undefined = params.get("net") === "0" ? undefined : {
 };
 if (location.hash) history.replaceState(null, "", location.pathname + location.search);
 
+// The Linux account (uid 1000, "user" in the image) takes the Veil username: renamed at the first
+// boot with it (renameUser), and named on the command line (kw.user) so the login shell and the
+// Wayland relay use it from the start of every boot after.
+const account = linuxName(hash.get("user") ?? params.get("user") ?? "");
+const fullName = (hash.get("name") ?? "").replace(/[:,=\n]/g, " ").trim().slice(0, 64);
+desk.userName = account || "user";
+
 say("Starting Veil Linux…");
+addEventListener("unhandledrejection", (e) => tell("error", String(e.reason?.message ?? e.reason)));
 vm = await createKernel({
 	kernel: cpus > 1 ? kernelSmpUrl! : kernelUrl,
 	cpus: cpus > 1 ? cpus : undefined,
-	worker: true,
-	distro: new URL(distro.url, location.href).href,
+	worker: isolated,
+	distro: distroUrl,
 	memoryMiB: memMiB,
 	memoryFallbackMiB: [3072, 2048, 1024].filter((m) => m < memMiB),
 	disks,
-	cmdline: "console=hvc0 rdinit=/init kw.wayland=1",
+	cmdline: `console=hvc0 rdinit=/init kw.wayland=1${account ? ` kw.user=${account}` : ""}`,
 	vsock: true,
-	gl: true,
-	gpu: true,
+	gl: !cli,
+	gpu: !cli,
+	mounts: params.get("shared") === "0" ? undefined : { "/media/shared": { fs: sharedFs(), timeout: 120000 } },
 	shm: true,
 	net,
 	log,
@@ -131,6 +169,15 @@ desk.scene.engine = engine;
 desk.output();
 engine.start();
 
+tell("ready");
+if (account) await renameUser(vm, account, fullName).catch((e) => log(`[desk] account: ${e}`));
+void vm.exec("sh", ["-c", '[ -d /media/shared ] && { [ -e "$HOME/Shared" ] || [ -L "$HOME/Shared" ] || ln -s /media/shared "$HOME/Shared"; }'], { user: 1000 }).catch(() => {});
+if (cli) {
+	void launch(vm, "foot").catch((e) => log(`[desk] terminal: ${e}`));
+	Object.assign(globalThis, { veil: { vm, desk, engine } });
+	await new Promise(() => {});
+}
+
 // The start menu's apps, then their icons.
 const refresh = async () => {
 	try {
@@ -139,11 +186,12 @@ const refresh = async () => {
 		const want = [...new Set(apps.map((a) => a.icon).filter((n) => n && !desk.icons.has(n)))];
 		const icons = await loadIcons(vm!, want, Math.round(64 * Math.min(devicePixelRatio || 1, 2)));
 		for (const [k, v] of icons) desk.icons.set(k, v);
-		desk.toggleMenu(false);
+		desk.redraw();
 	} catch (e) {
 		log(`[desk] apps: ${e}`);
 	}
 };
+desk.addShellApp(STORE_APP, await storeIcon(Math.round(64 * Math.min(devicePixelRatio || 1, 2))), () => new Store({ vm: vm!, apps: () => desk.apps, open: (a) => desk.start(a), refresh, log }));
 await refresh();
 setInterval(refresh, 60_000);
 Object.assign(globalThis, { veil: { vm, desk, engine, refresh } });

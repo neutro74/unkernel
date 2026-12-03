@@ -14,7 +14,7 @@
 // moves a window from anywhere in it (Alt+right-drag resizes).
 import { EDGE_BOTTOM, EDGE_LEFT, EDGE_RIGHT, EDGE_TOP, ROLE_POPUP, inRegion, type Engine } from "wland/engine";
 import { appFor, categoryOf, CATEGORIES, search, type App } from "./apps.ts";
-import type { Renderer, Tex } from "./gl.ts";
+import type { Renderer, Swizzle, Tex } from "./gl.ts";
 import { EVDEV } from "./keys.ts";
 import { Scene, type Surf, type Win } from "./scene.ts";
 import { C, fit, font, glyph, Layer, rgba, wallpaper, type Glyph } from "./ui.ts";
@@ -26,7 +26,7 @@ const GRIP = 6;
 const MENU_W = 640;
 const BTN: Record<number, number> = { 0: 0x110, 1: 0x112, 2: 0x111, 3: 0x113, 4: 0x114 };
 const PINS_KEY = "veil-desk-pins";
-const DEFAULT_PINS = ["foot", "thunar", "chromium", "org.xfce.mousepad"];
+const DEFAULT_PINS = ["foot", "thunar", "chromium", "org.xfce.mousepad", "veil-store"];
 
 type Ctx = OffscreenCanvasRenderingContext2D;
 type Rect = { x: number; y: number; w: number; h: number };
@@ -37,6 +37,23 @@ type Drag =
 type Entry = { key: string; app?: App; wins: Win[]; title: string };
 type MenuItem = { label: string; act: () => void; danger?: boolean } | null;
 
+/** An app the desktop draws itself, in a window of its own (the Store): its content is a canvas the desktop uploads. */
+export interface ShellApp {
+	readonly size: { w: number; h: number; minW: number; minH: number };
+	title(): string;
+	/** Draws the content, `w` × `h` logical px. */
+	draw(g: Ctx, w: number, h: number, t: number): void;
+	/** The pointer in the content; returns the CSS cursor. */
+	pointer(kind: "move" | "down" | "up" | "leave", x: number, y: number, button: number): string;
+	wheel(dy: number, x: number, y: number): void;
+	key(ev: KeyboardEvent): void;
+	/** Something is moving: draw every frame. */
+	animating(t: number): boolean;
+	/** Set by the desktop: the content changed. */
+	invalidate: () => void;
+	closed?(): void;
+}
+
 export interface DesktopHooks {
 	launch(app: App): void;
 	run(cmd: string, terminal?: boolean): void;
@@ -46,13 +63,34 @@ export interface DesktopHooks {
 
 const inside = (r: Rect, x: number, y: number) => x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h;
 const now = () => Math.floor(performance.now());
+/** 0..1 eased out (cubic): fast, then settling. */
+const ease = (x: number) => 1 - Math.pow(1 - Math.min(1, Math.max(0, x)), 3);
+const OPEN_MS = 220, CLOSE_MS = 160, MIN_MS = 240, MENU_MS = 200, MENU_OUT_MS = 120, POP_MS = 130, MORPH_MS = 260;
+
+/** A closed window's last picture, fading out. */
+interface Ghost {
+	t0: number;
+	frame: Rect;
+	title: Layer | null;
+	rad: number;
+	parts: { tex: Tex; x: number; y: number; w: number; h: number; swizzle: Swizzle; root: boolean }[];
+}
 
 export class Desktop {
 	readonly scene: Scene;
 	engine: Engine | null = null;
-	apps: App[] = [];
+	/** The guest's apps and the desktop's own (shell apps), for the menu and the taskbar. */
+	get apps(): App[] { return [...this.guestApps, ...[...this.shellApps.values()].map((x) => x.app)]; }
+	set apps(a: App[]) { this.guestApps = a; this.redraw(); }
+	private guestApps: App[] = [];
+	private shellApps = new Map<string, { app: App; make: () => ShellApp }>();
+	private shellWins = new Map<string, { app: ShellApp; win: Win; layer: Layer }>();
+	private shellSeq = 0;
 	icons = new Map<string, ImageBitmap | null>();
 	online = true;
+	userName = "user";
+	/** Terminal only: no taskbar or menu, each window full screen, and a terminal again when the last one closes. */
+	kiosk = false;
 
 	private W = 0;
 	private H = 0;
@@ -78,7 +116,18 @@ export class Desktop {
 	private menu = { open: false, query: "", cat: "Favorites", sel: 0, scroll: 0 };
 	private ctx: { x: number; y: number; items: MenuItem[] } | null = null;
 	private switcher: { list: Win[]; i: number } | null = null;
-	private toast: { text: string; until: number } | null = null;
+	private ghosts: Ghost[] = [];
+	private minAnim = new Map<string, { t0: number; on: boolean }>();
+	/** Maximize, fullscreen and tiling: the window grows or shrinks from `from` to where it is now, once its new size arrives (t0). */
+	private morphs = new Map<string, { from: Rect; gw: number; gh: number; req: number; t0: number | null; full: boolean; unfull: boolean }>();
+	/** Each window as last drawn: its frame on screen, and its size then. */
+	private shown = new Map<string, { f: Rect; gw: number; gh: number }>();
+	/** Apps started and not yet showing a window: the busy cursor, and a pulsing taskbar entry. */
+	private launching = new Map<string, { app: App; t0: number }>();
+	private menuAnim = { t0: -1e9, open: false };
+	private ctxT0 = 0;
+	private overlayMoving = false;
+	private switchT0 = 0;
 	private alt = { down: false, sent: false, used: false };
 	private keysSent = new Map<number, number>();
 	private pins: string[];
@@ -102,9 +151,14 @@ export class Desktop {
 			changed: (w) => { if (w) this.titles.get(w.key) && (this.titles.get(w.key)!.dirty = true); this.overlay.dirty = true; this.dirty = true; },
 			move: (w) => this.beginMove(w, true),
 			resize: (w, edges) => this.beginResize(w, edges),
-			maximize: (w, on) => { if (on) this.saveRect(w); else this.restoreRect(w); this.place(w); },
-			fullscreen: () => { this.dirty = true; this.overlay.dirty = true; },
-			minimize: (w, on) => { if (on && this.focus === w) this.focusTop(w); if (!on) this.raise(w); this.dirty = true; this.overlay.dirty = true; },
+			maximize: (w, on) => this.maximized(w, on),
+			fullscreen: (w, on) => {
+				this.morph(w, on ? "full" : "unfull");
+				if (on) { this.saveRect(w); this.place(w); } else this.restoreRect(w);
+				this.dirty = true;
+				this.overlay.dirty = true;
+			},
+			minimize: (w, on) => { this.minAnim.set(w.key, { t0: performance.now(), on }); if (on && this.focus === w) this.focusTop(w); if (!on) this.raise(w); this.dirty = true; this.overlay.dirty = true; },
 			cursor: (c) => this.setCursor(c),
 		});
 		this.listen();
@@ -114,12 +168,113 @@ export class Desktop {
 	// ---- geometry
 
 	private work(): Rect {
-		return { x: 0, y: 0, w: this.W, h: this.H - TB };
+		return { x: 0, y: 0, w: this.W, h: this.H - (this.kiosk ? 0 : TB) };
 	}
 
 	private frame(w: Win): Rect {
 		const t = w.decorated && !w.fullscreen ? TITLE : 0;
 		return { x: w.x, y: w.y - t, w: w.geo.width, h: w.geo.height + t };
+	}
+
+	/** Starts a morph from where the window is on screen now (mid-animation included); fullscreen's also fades the black behind it. */
+	private morph(w: Win, kind?: "full" | "unfull"): void {
+		const on = this.shown.get(w.key);
+		if (!on || this.drag?.win === w || w.minimized || !this.z.includes(w)) return;
+		this.morphs.set(w.key, { from: on.f, gw: on.gw, gh: on.gh, req: performance.now(), t0: null, full: kind === "full", unfull: kind === "unfull" });
+		this.dirty = true;
+	}
+
+	private maximized(w: Win, on: boolean): void {
+		this.morph(w);
+		if (on) this.saveRect(w);
+		else this.restoreRect(w);
+		this.place(w);
+		if (w.conn < 0 && on) { const a = this.work(); this.shellResize(w, a.w, a.h - TITLE); }
+	}
+
+	// ---- window operations: the client's (through the compositor) or, for the desktop's own windows, done here
+
+	private wmMaximize(w: Win, on: boolean): void {
+		if (w.conn >= 0) { this.engine?.setMaximized(w.conn, w.surface, on); return; }
+		if (w.maximized === on) return;
+		w.maximized = on;
+		this.maximized(w, on);
+	}
+
+	private wmMinimize(w: Win, on: boolean): void {
+		if (w.conn >= 0) { this.engine?.setMinimized(w.conn, w.surface, on); return; }
+		if (w.minimized === on) return;
+		w.minimized = on;
+		this.minAnim.set(w.key, { t0: performance.now(), on });
+		if (on && this.focus === w) this.focusTop(w);
+		if (!on) this.raise(w);
+		this.redraw();
+	}
+
+	private wmResize(w: Win, width: number, height: number): void {
+		if (w.conn >= 0) this.engine?.requestResize(w.conn, w.surface, width, height);
+		else this.shellResize(w, width, height);
+	}
+
+	private wmTiled(w: Win, edges: number, width = 0, height = 0): void {
+		if (w.conn >= 0) this.engine?.setTiled(w.conn, w.surface, edges, width, height);
+		else if (edges) this.shellResize(w, width, height);
+	}
+
+	// ---- the desktop's own apps
+
+	/** Adds an app the desktop draws (`make` builds it when first opened) to the menu and the taskbar. */
+	addShellApp(app: App, icon: ImageBitmap, make: () => ShellApp): void {
+		this.shellApps.set(app.id, { app, make });
+		this.icons.set(app.icon, icon);
+		this.redraw();
+	}
+
+	/** Opens a shell app's window, or brings it forward; returns its app. */
+	openShell(id: string): ShellApp | null {
+		const open = [...this.shellWins.values()].find((x) => x.win.appId === id);
+		if (open) { this.setFocus(open.win); return open.app; }
+		const spec = this.shellApps.get(id);
+		if (!spec) return null;
+		const app = spec.make();
+		const layer = new Layer(this.r);
+		const a = this.work();
+		const width = Math.min(app.size.w, a.w - 40), height = Math.min(app.size.h, a.h - TITLE - 40);
+		layer.size(width, height, this.dpr);
+		let win: Win | null = null;
+		app.invalidate = () => {
+			layer.dirty = true;
+			this.dirty = true;
+			if (win && win.title !== app.title()) { win.title = app.title(); const l = this.titles.get(win.key); if (l) l.dirty = true; this.overlay.dirty = true; }
+		};
+		win = this.scene.adopt(++this.shellSeq, id, app.title(), width, height, layer.tex);
+		win.minW = app.size.minW;
+		win.minH = app.size.minH;
+		this.shellWins.set(win.key, { app, win, layer });
+		return app;
+	}
+
+	private shellResize(w: Win, width: number, height: number): void {
+		const s = this.shellWins.get(w.key);
+		if (!s) return;
+		width = Math.round(Math.max(width, w.minW));
+		height = Math.round(Math.max(height, w.minH));
+		w.geo = { x: 0, y: 0, width, height };
+		const surf = this.scene.surfs.get(`${w.conn}:${w.surface}`);
+		if (surf) { surf.lw = width; surf.lh = height; }
+		s.layer.size(width, height, this.dpr);
+		const l = this.titles.get(w.key);
+		if (l) l.dirty = true;
+		this.redraw();
+	}
+
+	private shellClose(w: Win): void {
+		const s = this.shellWins.get(w.key);
+		if (!s) return;
+		this.shellWins.delete(w.key);
+		this.scene.release(w);
+		s.app.closed?.();
+		setTimeout(() => s.layer.destroy(), 400);
 	}
 
 	resize(): void {
@@ -133,6 +288,10 @@ export class Desktop {
 		this.r.upload(this.wall, wallpaper(this.W, this.H, this.dpr), true);
 		this.output();
 		for (const w of this.z) if (w.maximized || this.tiled.get(w.key)) this.place(w);
+		for (const sw of this.shellWins.values()) {
+			if (sw.win.maximized) this.shellResize(sw.win, this.W, this.H - TB - TITLE);
+			sw.layer.size(sw.win.geo.width, sw.win.geo.height, this.dpr);
+		}
 		this.dirty = true;
 	}
 
@@ -141,7 +300,8 @@ export class Desktop {
 		if (!e) return;
 		e.setScale(Math.max(1, Math.round(this.dpr)), Math.round(this.dpr * 120));
 		e.setOutput(this.W, this.H);
-		e.setBounds(this.W, this.H - TB, this.W, this.H - TB - TITLE);
+		const tb = this.kiosk ? 0 : TB;
+		e.setBounds(this.W, this.H - tb, this.W, this.H - tb - TITLE);
 	}
 
 	// ---- windows
@@ -154,20 +314,39 @@ export class Desktop {
 		w.y = Math.round(a.y + t + Math.max(0, (a.h - t - w.geo.height) / 2) + (n - 3) * 26);
 		w.x = Math.max(a.x, Math.min(w.x, a.x + a.w - Math.min(w.geo.width, a.w)));
 		w.y = Math.max(a.y + t, Math.min(w.y, a.y + a.h - Math.min(w.geo.height, a.h - t)));
-		if (w.geo.width > a.w || w.geo.height + t > a.h) this.engine?.requestResize(w.conn, w.surface, Math.min(w.geo.width, a.w - 40), Math.min(w.geo.height, a.h - t - 40));
+		if (w.geo.width > a.w || w.geo.height + t > a.h) this.wmResize(w, Math.min(w.geo.width, a.w - 40), Math.min(w.geo.height, a.h - t - 40));
 		if (w.maximized) this.place(w);
 		this.z.push(w);
 		this.fade.set(w.key, performance.now());
 		this.setFocus(w);
-		this.toast = null;
+		const app = appFor(this.apps, w.appId);
+		if (app && this.launching.delete(app.id)) this.updateCursor();
 		this.overlay.dirty = true;
 		this.dirty = true;
+		if (this.kiosk) {
+			if (w.fullscreen) this.place(w);
+			else this.engine?.setFullscreen(w.conn, w.surface, true);
+		}
 	}
 
 	private unmapped(w: Win): void {
+		const shown = this.z.includes(w) && !w.minimized;
 		this.z = this.z.filter((x) => x !== w);
-		this.titles.get(w.key)?.destroy();
+		const title = this.titles.get(w.key) ?? null;
+		if (shown) {
+			const ox = w.x - w.geo.x, oy = w.y - w.geo.y;
+			const deco = w.decorated && !w.fullscreen;
+			this.ghosts.push({
+				t0: performance.now(), frame: this.frame(w), title: deco ? title : null,
+				rad: w.maximized || w.fullscreen || this.tiled.get(w.key) ? 0 : RADIUS,
+				parts: this.scene.stack(w).filter((p) => p.tex && p.lw).map((p) => ({ tex: p.tex!, x: ox + p.x, y: oy + p.y, w: p.lw, h: p.lh, swizzle: p.swizzle, root: p.surface === w.surface && deco })),
+			});
+			if (!deco) title?.destroy();
+		} else title?.destroy();
 		this.titles.delete(w.key);
+		this.minAnim.delete(w.key);
+		this.morphs.delete(w.key);
+		this.shown.delete(w.key);
 		this.saved.delete(w.key);
 		this.tiled.delete(w.key);
 		this.sentPos.delete(w.key);
@@ -177,6 +356,7 @@ export class Desktop {
 		if (this.focus === w) { this.focus = null; this.focusTop(); }
 		this.overlay.dirty = true;
 		this.dirty = true;
+		if (this.kiosk && !this.z.length) setTimeout(() => { if (!this.z.length) this.hooks.run("foot", false); }, 400);
 	}
 
 	/** Places a maximized, fullscreen or tiled window where its state says. */
@@ -203,7 +383,7 @@ export class Desktop {
 		if (!s) return;
 		w.x = s.x;
 		w.y = s.y;
-		this.engine?.requestResize(w.conn, w.surface, s.w, s.h);
+		this.wmResize(w, s.w, s.h);
 	}
 
 	private raise(w: Win): void {
@@ -218,12 +398,12 @@ export class Desktop {
 		for (const [code, conn] of this.keysSent) { e?.key(conn, now(), code, false); }
 		this.keysSent.clear();
 		this.alt.sent = false;
-		if (prev && (!w || prev.conn !== w.conn)) e?.keyboardLeave(prev.conn);
+		if (prev && prev.conn >= 0 && (!w || prev.conn !== w.conn)) e?.keyboardLeave(prev.conn);
 		this.focus = w;
 		if (w) {
-			if (w.minimized) e?.setMinimized(w.conn, w.surface, false);
+			if (w.minimized) this.wmMinimize(w, false);
 			this.raise(w);
-			e?.keyboardEnter(w.conn, w.surface);
+			if (w.conn >= 0) e?.keyboardEnter(w.conn, w.surface);
 		}
 		for (const l of this.titles.values()) l.dirty = true;
 		this.overlay.dirty = true;
@@ -236,25 +416,25 @@ export class Desktop {
 	}
 
 	private minimize(w: Win): void {
-		this.engine?.setMinimized(w.conn, w.surface, true);
+		this.wmMinimize(w, true);
 	}
 
 	private toggleMax(w: Win): void {
-		this.engine?.setMaximized(w.conn, w.surface, !w.maximized);
+		this.wmMaximize(w, !w.maximized);
 	}
 
 	private close(w: Win): void {
-		this.engine?.close(w.conn, w.surface);
+		if (w.conn < 0) this.shellClose(w);
+		else this.engine?.close(w.conn, w.surface);
 	}
 
 	private tile(w: Win, edges: number): void {
-		const e = this.engine;
-		if (!e) return;
-		if (w.maximized) e.setMaximized(w.conn, w.surface, false);
+		if (w.maximized) this.wmMaximize(w, false);
 		const a = this.work();
+		this.morph(w);
 		if (!edges) {
 			this.tiled.delete(w.key);
-			e.setTiled(w.conn, w.surface, 0);
+			this.wmTiled(w, 0);
 			this.restoreRect(w);
 			return;
 		}
@@ -262,21 +442,21 @@ export class Desktop {
 		this.tiled.set(w.key, edges);
 		const t = w.decorated ? TITLE : 0;
 		const half = Math.floor(a.w / 2);
-		e.setTiled(w.conn, w.surface, edges, edges & EDGE_RIGHT ? a.w - half : half, a.h - t);
+		this.wmTiled(w, edges, edges & EDGE_RIGHT ? a.w - half : half, a.h - t);
 		this.place(w);
 	}
 
 	private beginMove(w: Win, fromApp: boolean): void {
-		if (fromApp && this.grab) { this.engine?.pointerLeave(this.grab.surf.conn); this.grab = null; this.entered = null; }
+		if (fromApp && this.grab) { this.leave(this.grab.surf); this.grab = null; this.entered = null; }
 		if (w.fullscreen) return;
 		this.drag = { kind: "move", win: w, dx: this.ptr.x - w.x, dy: this.ptr.y - w.y, moved: false };
 		this.setCursor("grabbing");
 	}
 
 	private beginResize(w: Win, edges: number): void {
-		if (this.grab) { this.engine?.pointerLeave(this.grab.surf.conn); this.grab = null; this.entered = null; }
+		if (this.grab) { this.leave(this.grab.surf); this.grab = null; this.entered = null; }
 		if (w.maximized || w.fullscreen || !edges) return;
-		if (this.tiled.get(w.key)) { this.tiled.delete(w.key); this.saved.delete(w.key); this.engine?.setTiled(w.conn, w.surface, 0); }
+		if (this.tiled.get(w.key)) { this.tiled.delete(w.key); this.saved.delete(w.key); this.wmTiled(w, 0); }
 		this.drag = { kind: "resize", win: w, edges, sx: this.ptr.x, sy: this.ptr.y, w: w.geo.width, h: w.geo.height, right: w.x + w.geo.width, bottom: w.y + w.geo.height };
 	}
 
@@ -291,8 +471,8 @@ export class Desktop {
 				if (w.maximized || this.tiled.get(w.key)) {
 					const s = this.saved.get(w.key);
 					const ratio = (x - w.x) / Math.max(1, w.geo.width);
-					if (w.maximized) this.engine?.setMaximized(w.conn, w.surface, false);
-					if (this.tiled.get(w.key)) { this.tiled.delete(w.key); this.engine?.setTiled(w.conn, w.surface, 0); this.restoreRect(w); }
+					if (w.maximized) this.wmMaximize(w, false);
+					if (this.tiled.get(w.key)) { this.tiled.delete(w.key); this.wmTiled(w, 0); this.restoreRect(w); }
 					this.saved.delete(w.key);
 					const nw = s?.w ?? w.geo.width;
 					d.dx = Math.round(ratio * nw);
@@ -313,7 +493,7 @@ export class Desktop {
 			if (d.edges & EDGE_TOP) nh = d.h - (y - d.sy);
 			nw = Math.max(nw, w.minW || 160, 120);
 			nh = Math.max(nh, w.minH || 80, 60);
-			this.engine?.requestResize(w.conn, w.surface, Math.round(nw), Math.round(nh));
+			this.wmResize(w, Math.round(nw), Math.round(nh));
 		}
 		this.dirty = true;
 	}
@@ -322,7 +502,7 @@ export class Desktop {
 		const d = this.drag;
 		this.drag = null;
 		if (d?.kind === "move" && this.snap) {
-			if (this.snap.edges === -1) { this.saveRect(d.win); this.engine?.setMaximized(d.win.conn, d.win.surface, true); }
+			if (this.snap.edges === -1) { this.saveRect(d.win); this.wmMaximize(d.win, true); }
 			else this.tile(d.win, this.snap.edges);
 		}
 		this.snap = null;
@@ -353,6 +533,12 @@ export class Desktop {
 			}
 			e.wins.push(w);
 		}
+		for (const { app } of this.launching.values()) {
+			if (byApp.has(app.id)) continue;
+			const e = { key: app.id, app, wins: [], title: app.name };
+			byApp.set(app.id, e);
+			out.push(e);
+		}
 		return out;
 	}
 
@@ -361,8 +547,8 @@ export class Desktop {
 	}
 
 	private activate(e: Entry): void {
-		this.menu.open = false;
-		if (!e.wins.length) { if (e.app) this.start(e.app); return; }
+		this.toggleMenu(false);
+		if (!e.wins.length) { if (e.app && !this.launching.has(e.app.id)) this.start(e.app); return; }
 		const top = [...this.z].reverse().find((w) => e.wins.includes(w));
 		if (e.wins.length === 1 && top && this.focus === top && !top.minimized) { this.minimize(top); return; }
 		if (this.focus && e.wins.includes(this.focus) && e.wins.length > 1) {
@@ -374,10 +560,13 @@ export class Desktop {
 	}
 
 	start(app: App): void {
-		this.menu.open = false;
-		this.toast = { text: `Starting ${app.name}…`, until: performance.now() + 20_000 };
-		this.overlay.dirty = true;
-		this.dirty = true;
+		if (this.menu.open) this.toggleMenu(false);
+		if (this.shellApps.has(app.id)) { this.openShell(app.id); return; }
+		const t0 = performance.now();
+		this.launching.set(app.id, { app, t0 });
+		setTimeout(() => { if (this.launching.get(app.id)?.t0 === t0) { this.launching.delete(app.id); this.updateCursor(); this.redraw(); } }, 30_000);
+		this.updateCursor();
+		this.redraw();
 		this.hooks.launch(app);
 	}
 
@@ -396,11 +585,32 @@ export class Desktop {
 		}
 		for (const w of this.z) {
 			const s = `${w.x},${w.y}`;
-			if (e && this.sentPos.get(w.key) !== s) { this.sentPos.set(w.key, s); e.setWindowPosition(w.conn, w.surface, w.x, w.y); }
+			if (e && w.conn >= 0 && this.sentPos.get(w.key) !== s) { this.sentPos.set(w.key, s); e.setWindowPosition(w.conn, w.surface, w.x, w.y); }
 		}
-		if (this.toast && t > this.toast.until) { this.toast = null; this.overlay.dirty = true; this.dirty = true; }
-		let animating = false;
-		for (const [k, t0] of this.fade) { if (t - t0 > 180) this.fade.delete(k); else animating = true; }
+		let animating = this.launching.size > 0;
+		for (const [k, t0] of this.fade) { if (t - t0 > OPEN_MS) this.fade.delete(k); else animating = true; }
+		for (const [k, a] of this.minAnim) { if (t - a.t0 > MIN_MS) this.minAnim.delete(k); else animating = true; }
+		this.ghosts = this.ghosts.filter((g) => { if (t - g.t0 <= CLOSE_MS) return (animating = true); g.title?.destroy(); return false; });
+		const menuMoving = t - this.menuAnim.t0 < (this.menuAnim.open ? MENU_MS : MENU_OUT_MS);
+		const ctxMoving = !!this.ctx && t - this.ctxT0 < POP_MS;
+		// One more redraw once they stop, so the last frame drawn is the settled one.
+		const overlayMoving = menuMoving || ctxMoving;
+		if (overlayMoving || this.overlayMoving) { this.overlay.dirty = true; animating = true; }
+		this.overlayMoving = overlayMoving;
+		if (this.switcher && t - this.switchT0 < POP_MS) animating = true;
+		for (const [k, m] of this.morphs) {
+			const w = this.scene.wins.get(k);
+			if (!w) { this.morphs.delete(k); continue; }
+			// The app's new size has arrived (or is not coming): move.
+			if (m.t0 === null && (Math.abs(w.geo.width - m.gw) > 1 || Math.abs(w.geo.height - m.gh) > 1 || t - m.req > 450)) m.t0 = t;
+			if (m.t0 !== null && t - m.t0 > MORPH_MS) this.morphs.delete(k);
+			else animating = true;
+		}
+		for (const sw of this.shellWins.values()) {
+			if (sw.win.minimized && !this.minAnim.has(sw.win.key)) continue;
+			if (sw.app.animating(t)) { sw.layer.dirty = true; animating = true; }
+			if (sw.layer.dirty) { sw.layer.update((g) => sw.app.draw(g, sw.win.geo.width, sw.win.geo.height, t)); this.dirty = true; }
+		}
 		if (!this.dirty && !animating && !this.overlay.dirty) return;
 		this.dirty = false;
 		const r = this.r;
@@ -408,48 +618,119 @@ export class Desktop {
 		r.begin(0.047, 0.051, 0.07);
 		if (this.wall) r.image(this.wall, 0, 0, this.W * d, this.H * d);
 		const full = [...this.z].reverse().find((w) => w.fullscreen && !w.minimized);
-		for (const w of this.z) if (!w.minimized && w !== full) this.drawWindow(w, t);
+		const fade = (m: { t0: number | null } | undefined) => (m ? (m.t0 === null ? 0 : ease((t - m.t0) / MORPH_MS)) : 1);
+		for (const w of this.z) {
+			if ((w.minimized && !this.minAnim.get(w.key)?.on) || w === full) continue;
+			const m = this.morphs.get(w.key);
+			// Back from fullscreen: the black it was on fades as it shrinks.
+			if (m?.unfull) r.fill(0, 0, this.W * d, this.H * d, 0, [0, 0, 0, 1 - fade(m)]);
+			this.drawWindow(w, t);
+		}
+		for (const gh of this.ghosts) this.drawGhost(gh, t);
 		if (this.snap) {
 			const s = this.snap.rect;
 			r.fill((s.x + 8) * d, (s.y + 8) * d, (s.w - 16) * d, (s.h - 16) * d, 14 * d, rgba("#e9e9f1", 0.08), 1.5 * d, rgba("#e9e9f1", 0.35));
 		}
+		const overlay = !full || this.focus !== full || this.menu.open || !!this.switcher;
 		if (full) {
-			r.fill(0, 0, this.W * d, this.H * d, 0, [0, 0, 0, 1]);
+			const m = this.morphs.get(full.key);
+			const p = m?.full ? fade(m) : 1;
+			// Going fullscreen: the taskbar stays under the black as it fades in.
+			if (p < 1 && !overlay) this.drawShell(t);
+			r.fill(0, 0, this.W * d, this.H * d, 0, [0, 0, 0, p]);
 			this.drawWindow(full, t);
 		}
-		if (!full || this.focus !== full || this.menu.open || this.switcher) {
-			this.overlay.update((g) => this.drawOverlay(g));
-			r.image(this.overlay.tex, 0, 0, this.W * d, this.H * d);
-		}
+		if (overlay) this.drawShell(t);
 		if (this.switcher) this.drawSwitcher();
+	}
+
+	/**
+	 * Where a window's animation puts it on screen: x → (tx + x·sx), y → (ty + y·sy), logical px, and how opaque.
+	 * Opening grows it a little and fades it in; (un)minimizing shrinks it into its taskbar entry; maximize,
+	 * fullscreen and tiling morph it from where it was to where it is, once the app has drawn its new size.
+	 */
+	private motion(w: Win, t: number): { tx: number; ty: number; sx: number; sy: number; a: number } {
+		const f = this.frame(w);
+		const mo = this.morphs.get(w.key);
+		if (mo) {
+			if (mo.t0 === null) return { tx: mo.from.x - w.x, ty: mo.from.y + (mo.from.h - mo.gh) - w.y, sx: 1, sy: 1, a: 1 };
+			const p = ease((t - mo.t0) / MORPH_MS);
+			const rx = mo.from.x + (f.x - mo.from.x) * p, ry = mo.from.y + (f.y - mo.from.y) * p;
+			const sx = (mo.from.w + (f.w - mo.from.w) * p) / Math.max(1, f.w), sy = (mo.from.h + (f.h - mo.from.h) * p) / Math.max(1, f.h);
+			return { tx: rx - f.x * sx, ty: ry - f.y * sy, sx, sy, a: 1 };
+		}
+		const about = (ox: number, oy: number, s: number, a: number) => ({ tx: ox * (1 - s), ty: oy * (1 - s), sx: s, sy: s, a });
+		const m = this.minAnim.get(w.key);
+		if (m) {
+			const h = this.hits.find((x) => x.id.startsWith("e:") && this.entries().some((e) => `e:${e.key}` === x.id && e.wins.includes(w)));
+			const p = ease((t - m.t0) / MIN_MS);
+			const k = m.on ? p : 1 - p;
+			return about(h ? h.x + h.w / 2 : this.W / 2, h ? h.y : this.H, 1 - 0.8 * k, 1 - k);
+		}
+		const t0 = this.fade.get(w.key);
+		if (t0 !== undefined) {
+			const p = ease((t - t0) / OPEN_MS);
+			return about(f.x + f.w / 2, f.y + f.h / 2, 0.94 + 0.06 * p, p);
+		}
+		return { tx: 0, ty: 0, sx: 1, sy: 1, a: 1 };
+	}
+
+	/** The taskbar, menus and tooltips; starting apps' taskbar entries breathe until a window shows. */
+	private drawShell(t: number): void {
+		const r = this.r, d = this.dpr;
+		this.overlay.update((g) => this.drawOverlay(g));
+		r.image(this.overlay.tex, 0, 0, this.W * d, this.H * d);
+		const a = 0.05 + 0.07 * (0.5 + 0.5 * Math.sin(t / 170));
+		for (const id of this.launching.keys()) {
+			const h = this.hits.find((x) => x.id === `e:${id}`);
+			if (h) r.fill(h.x * d, h.y * d, h.w * d, h.h * d, 8 * d, rgba("#e9e9f1", a));
+		}
 	}
 
 	private drawWindow(w: Win, t: number): void {
 		const r = this.r;
-		const d = this.dpr;
-		const t0 = this.fade.get(w.key);
-		const alpha = t0 === undefined ? 1 : Math.min(1, (t - t0) / 180);
+		const mo = this.motion(w, t);
+		const d0 = this.dpr;
+		const X = (x: number) => (mo.tx + x * mo.sx) * d0;
+		const Y = (y: number) => (mo.ty + y * mo.sy) * d0;
+		const dW = d0 * mo.sx, dH = d0 * mo.sy, d = d0 * Math.min(mo.sx, mo.sy);
+		const alpha = mo.a;
 		const f = this.frame(w);
+		this.shown.set(w.key, { f: { x: mo.tx + f.x * mo.sx, y: mo.ty + f.y * mo.sy, w: f.w * mo.sx, h: f.h * mo.sy }, gw: w.geo.width, gh: w.geo.height });
 		const deco = w.decorated && !w.fullscreen;
 		const square = w.maximized || w.fullscreen || !!this.tiled.get(w.key);
 		const rad = square ? 0 : RADIUS;
 		if (deco) {
-			r.drawShadow(f.x * d, f.y * d, f.w * d, f.h * d, rad * d, (this.focus === w ? 28 : 16) * d, (this.focus === w ? 0.5 : 0.32) * alpha, 8 * d);
+			r.drawShadow(X(f.x), Y(f.y), f.w * dW, f.h * dH, rad * d, (this.focus === w ? 28 : 16) * d, (this.focus === w ? 0.5 : 0.32) * alpha, 8 * d);
 			let l = this.titles.get(w.key);
 			if (!l) { l = new Layer(r); this.titles.set(w.key, l); }
-			l.size(f.w, TITLE, d);
+			l.size(f.w, TITLE, d0);
 			l.update((g) => this.drawTitle(g, w, f.w, rad));
-			r.image(l.tex, f.x * d, f.y * d, f.w * d, TITLE * d, { alpha });
+			r.image(l.tex, X(f.x), Y(f.y), f.w * dW, TITLE * dH, { alpha });
 		} else if (!w.fullscreen && w.geo.x === 0 && w.geo.y === 0) {
 			// An app that draws its own frame but no shadow (GTK 3 without a compositor's blessing): the desktop's.
-			r.drawShadow(w.x * d, w.y * d, w.geo.width * d, w.geo.height * d, (square ? 0 : 6) * d, (this.focus === w ? 24 : 14) * d, (this.focus === w ? 0.45 : 0.3) * alpha, 6 * d);
+			r.drawShadow(X(w.x), Y(w.y), w.geo.width * dW, w.geo.height * dH, (square ? 0 : 6) * d, (this.focus === w ? 24 : 14) * d, (this.focus === w ? 0.45 : 0.3) * alpha, 6 * d);
 		}
 		const ox = w.x - w.geo.x, oy = w.y - w.geo.y;
 		for (const s of this.scene.stack(w)) {
 			if (!s.tex || !s.lw) continue;
 			const root = s.surface === w.surface;
-			r.image(s.tex, (ox + s.x) * d, (oy + s.y) * d, s.lw * d, s.lh * d, { alpha, swizzle: s.swizzle, radius: root && deco ? rad * d : 0, bottomOnly: root && deco });
+			r.image(s.tex, X(ox + s.x), Y(oy + s.y), s.lw * dW, s.lh * dH, { alpha, swizzle: s.swizzle, radius: root && deco ? rad * d : 0, bottomOnly: root && deco });
 		}
+	}
+
+	private drawGhost(gh: Ghost, t: number): void {
+		const r = this.r;
+		const p = ease((t - gh.t0) / CLOSE_MS);
+		const s = 1 - 0.04 * p, a = 1 - p;
+		const f = gh.frame, cx = f.x + f.w / 2, cy = f.y + f.h / 2, d0 = this.dpr, d = d0 * s;
+		const X = (x: number) => (cx + (x - cx) * s) * d0;
+		const Y = (y: number) => (cy + (y - cy) * s) * d0;
+		if (gh.title) {
+			r.drawShadow(X(f.x), Y(f.y), f.w * d, f.h * d, gh.rad * d, 16 * d, 0.32 * a, 8 * d);
+			r.image(gh.title.tex, X(f.x), Y(f.y), f.w * d, TITLE * d, { alpha: a });
+		}
+		for (const q of gh.parts) r.image(q.tex, X(q.x), Y(q.y), q.w * d, q.h * d, { alpha: a, swizzle: q.swizzle, radius: q.root ? gh.rad * d : 0, bottomOnly: q.root });
 	}
 
 	private drawTitle(g: Ctx, w: Win, width: number, rad: number): void {
@@ -483,11 +764,39 @@ export class Desktop {
 	}
 
 	private drawOverlay(g: Ctx): void {
+		if (this.kiosk) {
+			if (this.z.length) return;
+			g.fillStyle = C.muted;
+			g.font = font(14);
+			g.textAlign = "center";
+			g.fillText("Opening the terminal…", this.W / 2, this.H / 2);
+			g.textAlign = "left";
+			return;
+		}
 		this.hits = [];
 		this.drawTaskbar(g);
-		if (this.menu.open) this.drawMenu(g);
-		if (this.toast) this.drawToast(g);
-		if (this.ctx) this.drawContext(g);
+		const t = performance.now();
+		const ma = this.menuAnim;
+		if (this.menu.open || t - ma.t0 < MENU_OUT_MS) {
+			const p = this.menu.open ? ease((t - ma.t0) / MENU_MS) : 1 - (t - ma.t0) / MENU_OUT_MS;
+			const before = this.hits.length;
+			g.save();
+			g.globalAlpha = Math.max(0, p);
+			g.translate(0, (1 - p) * (this.menu.open ? 18 : 8));
+			this.drawMenu(g);
+			g.restore();
+			if (!this.menu.open) this.hits.length = before;
+		}
+		if (this.ctx) {
+			const p = ease((t - this.ctxT0) / POP_MS);
+			g.save();
+			g.globalAlpha = p;
+			g.translate(this.ctx.x, this.ctx.y);
+			g.scale(0.96 + 0.04 * p, 0.96 + 0.04 * p);
+			g.translate(-this.ctx.x, -this.ctx.y);
+			this.drawContext(g);
+			g.restore();
+		}
 		const tip = this.hits.find((h) => h.id === this.hover)?.tip;
 		if (tip && !this.ctx && !this.menu.open) this.drawTip(g, tip);
 	}
@@ -704,7 +1013,7 @@ export class Desktop {
 		g.fillStyle = C.text;
 		glyph(g, "ghost", R.x + 27, fy + foot / 2 - 9, 18);
 		g.font = font(13.5, 550);
-		g.fillText("user", R.x + 60, fy + foot / 2);
+		g.fillText(fit(g, this.userName, R.w - 170), R.x + 60, fy + foot / 2);
 		const pb: Hit = { id: "power", x: R.x + R.w - 52, y: fy + 9, w: 40, h: 40, tip: "Power", act: (ev) => this.powerMenu(ev) };
 		this.button(g, pb);
 		g.strokeStyle = C.text;
@@ -715,21 +1024,6 @@ export class Desktop {
 			this.button(g, tb);
 			glyph(g, "terminal", tb.x + 10, tb.y + 10, 20);
 		}
-	}
-
-	private drawToast(g: Ctx): void {
-		const t = this.toast!;
-		g.font = font(13);
-		const w = g.measureText(t.text).width + 36;
-		const x = this.W - w - 12, y = this.H - TB - 12 - 40;
-		g.fillStyle = "rgba(28, 29, 39, 0.97)";
-		g.beginPath();
-		g.roundRect(x, y, w, 40, 10);
-		g.fill();
-		g.strokeStyle = C.line2;
-		g.stroke();
-		g.fillStyle = C.text;
-		g.fillText(t.text, x + 18, y + 20.5);
 	}
 
 	private drawTip(g: Ctx, text: string): void {
@@ -787,18 +1081,19 @@ export class Desktop {
 		const th = cell * 0.62;
 		const W = cell * n + 24, H = th + 60;
 		const x0 = (this.W - W) / 2, y0 = (this.H - H) / 2;
-		r.drawShadow(x0 * d, y0 * d, W * d, H * d, 16 * d, 40 * d, 0.6, 10 * d);
-		r.fill(x0 * d, y0 * d, W * d, H * d, 16 * d, rgba(C.surface, 0.97), 1 * d, rgba("#e1e4ff", 0.14));
+		const a = ease((performance.now() - this.switchT0) / POP_MS);
+		r.drawShadow(x0 * d, y0 * d, W * d, H * d, 16 * d, 40 * d, 0.6 * a, 10 * d);
+		r.fill(x0 * d, y0 * d, W * d, H * d, 16 * d, rgba(C.surface, 0.97 * a), 1 * d, rgba("#e1e4ff", 0.14 * a));
 		sw.list.forEach((w, i) => {
 			const cx = x0 + 12 + i * cell;
-			if (i === sw.i) r.fill((cx + 4) * d, (y0 + 10) * d, (cell - 8) * d, (H - 20) * d, 12 * d, rgba("#e9e9f1", 0.1), 1 * d, rgba("#e9e9f1", 0.25));
+			if (i === sw.i) r.fill((cx + 4) * d, (y0 + 10) * d, (cell - 8) * d, (H - 20) * d, 12 * d, rgba("#e9e9f1", 0.1 * a), 1 * d, rgba("#e9e9f1", 0.25 * a));
 			const root = this.scene.surfs.get(`${w.conn}:${w.surface}`);
 			if (root?.tex && root.lw) {
 				const gx = w.geo.x, gy = w.geo.y, gw = w.geo.width || root.lw, gh = w.geo.height || root.lh;
 				const s = Math.min((cell - 28) / gw, (th - 10) / gh);
 				const dw = gw * s, dh = gh * s;
 				const uv = [gx / root.lw, gy / root.lh, (gx + gw) / root.lw, (gy + gh) / root.lh];
-				r.image(root.tex, (cx + (cell - dw) / 2) * d, (y0 + 18 + (th - 10 - dh) / 2) * d, dw * d, dh * d, { swizzle: root.swizzle, radius: 6 * d, uv });
+				r.image(root.tex, (cx + (cell - dw) / 2) * d, (y0 + 18 + (th - 10 - dh) / 2) * d, dw * d, dh * d, { swizzle: root.swizzle, radius: 6 * d, uv, alpha: a });
 			}
 		});
 		this.switchLayer.size(W, H, d);
@@ -811,10 +1106,11 @@ export class Desktop {
 				g.fillText(fit(g, w.title || w.appId || "Window", cell - 20), 12 + i * cell + cell / 2, H - 22);
 			});
 		});
-		r.image(this.switchLayer.tex, x0 * d, y0 * d, W * d, H * d);
+		r.image(this.switchLayer.tex, x0 * d, y0 * d, W * d, H * d, { alpha: a });
 	}
 
-	private redraw(): void {
+	/** Draws the next frame even if nothing changed. */
+	redraw(): void {
 		this.overlay.dirty = true;
 		this.dirty = true;
 	}
@@ -822,7 +1118,10 @@ export class Desktop {
 	// ---- shell actions
 
 	toggleMenu(open = !this.menu.open): void {
-		this.menu = { ...this.menu, open, query: "", sel: 0, scroll: 0, cat: "Favorites" };
+		if (this.kiosk || open === this.menu.open) return;
+		// Closing keeps what it showed, so it fades out as it was; opening starts fresh.
+		this.menu = open ? { open, query: "", sel: 0, scroll: 0, cat: "Favorites" } : { ...this.menu, open };
+		this.menuAnim = { t0: performance.now(), open };
 		this.ctx = null;
 		this.redraw();
 	}
@@ -830,7 +1129,7 @@ export class Desktop {
 	private showDesktop(): void {
 		const visible = this.z.filter((w) => !w.minimized);
 		if (visible.length) for (const w of visible) this.minimize(w);
-		else for (const w of this.z) this.engine?.setMinimized(w.conn, w.surface, false);
+		else for (const w of this.z) this.wmMinimize(w, false);
 	}
 
 	private entryMenu(e: Entry, ev: PointerEvent): void {
@@ -847,12 +1146,14 @@ export class Desktop {
 			}
 			items.push({ label: e.wins.length > 1 ? "Close all windows" : "Close window", act: () => e.wins.forEach((w) => this.close(w)), danger: true });
 		}
+		this.ctxT0 = performance.now();
 		this.ctx = { x: ev.clientX, y: this.H - TB - 8 - (items.reduce((s, i) => s + (i ? 34 : 9), 0) + 10), items };
 		this.redraw();
 	}
 
 	private appMenu(a: App, ev: PointerEvent): void {
 		const pinned = this.pins.includes(a.id);
+		this.ctxT0 = performance.now();
 		this.ctx = { x: ev.clientX, y: ev.clientY, items: [
 			{ label: `Open ${a.name}`, act: () => this.start(a) },
 			{ label: pinned ? "Unpin from taskbar" : "Pin to taskbar", act: () => { this.pins = pinned ? this.pins.filter((p) => p !== a.id) : [...this.pins, a.id]; this.savePins(); } },
@@ -861,6 +1162,7 @@ export class Desktop {
 	}
 
 	private powerMenu(ev: PointerEvent): void {
+		this.ctxT0 = performance.now();
 		this.ctx = { x: ev.clientX - 160, y: ev.clientY - 90, items: [
 			{ label: "Restart", act: () => this.hooks.power("restart") },
 			{ label: "Shut down", act: () => this.hooks.power("shutdown"), danger: true },
@@ -871,6 +1173,7 @@ export class Desktop {
 	private desktopMenu(ev: PointerEvent): void {
 		const term = this.apps.find((a) => a.id === "foot");
 		const files = this.apps.find((a) => a.id === "thunar");
+		this.ctxT0 = performance.now();
 		this.ctx = { x: ev.clientX, y: ev.clientY, items: [
 			...(term ? [{ label: "Open Terminal", act: () => this.start(term) }] : []),
 			...(files ? [{ label: "Open Files", act: () => this.start(files) }] : []),
@@ -926,7 +1229,13 @@ export class Desktop {
 	private setCursor(c: string): void {
 		if (c === this.cursor) return;
 		this.cursor = c;
-		this.canvas.style.cursor = c;
+		this.updateCursor();
+	}
+
+	/** The system's busy cursor (an arrow with a spinner) while an app starts, where the pointer would be an arrow. */
+	private updateCursor(): void {
+		const plain = this.cursor === "default" || this.cursor === "auto" || this.cursor === "";
+		this.canvas.style.cursor = this.launching.size && plain ? "progress" : this.cursor;
 	}
 
 	private setHover(id: string): void {
@@ -938,12 +1247,23 @@ export class Desktop {
 	}
 
 	private enter(s: Surf | null, lx: number, ly: number): void {
-		const e = this.engine;
-		if (!e) return;
-		if (this.entered && (!s || this.entered.conn !== s.conn)) e.pointerLeave(this.entered.conn);
-		if (s && (this.entered?.conn !== s.conn || this.entered.surface !== s.surface)) e.pointerEnter(s.conn, s.surface, lx, ly);
+		const prev = this.entered;
+		// A client's pointer focus is per connection; the desktop's own windows are each their own.
+		if (prev && !(s && prev.conn === s.conn && (prev.conn >= 0 || prev.surface === s.surface))) this.leave(prev);
+		if (s && s.conn >= 0 && (prev?.conn !== s.conn || prev.surface !== s.surface)) this.engine?.pointerEnter(s.conn, s.surface, lx, ly);
 		this.entered = s;
 		if (!s) this.setCursor("default");
+	}
+
+	private leave(s: Surf): void {
+		if (s.conn >= 0) this.engine?.pointerLeave(s.conn);
+		else this.shellWins.get(`${s.conn}:${s.root}`)?.app.pointer("leave", 0, 0, 0);
+	}
+
+	/** The pointer into a desktop-owned window, at screen x, y. */
+	private shellPointer(s: Surf, kind: "move" | "down" | "up", x: number, y: number, button: number): void {
+		const sw = this.shellWins.get(`${s.conn}:${s.root}`);
+		if (sw) this.setCursor(sw.app.pointer(kind, x - sw.win.x, y - sw.win.y, button));
 	}
 
 	private dismissPopups(keep?: Surf): void {
@@ -991,6 +1311,7 @@ export class Desktop {
 		if (this.drag) { this.dragTo(x, y); return; }
 		if (this.grab) {
 			const s = this.grab.surf;
+			if (s.conn < 0) { this.shellPointer(s, "move", x, y, 0); return; }
 			const w = this.scene.win(s.conn, s.root);
 			if (w && e) e.pointerMotion(s.conn, ev.timeStamp | 0, x - (w.x - w.geo.x + s.x), y - (w.y - w.geo.y + s.y), { dx: ev.movementX || 0, dy: ev.movementY || 0, time: ev.timeStamp * 1e3 });
 			return;
@@ -1002,6 +1323,7 @@ export class Desktop {
 		if (t?.part === "surface") {
 			this.setHover("");
 			this.enter(t.surf!, t.lx!, t.ly!);
+			if (t.surf!.conn < 0) { this.shellPointer(t.surf!, "move", x, y, 0); return; }
 			e?.pointerMotion(t.surf!.conn, ev.timeStamp | 0, t.lx!, t.ly!, { dx: ev.movementX || 0, dy: ev.movementY || 0, time: ev.timeStamp * 1e3 });
 			return;
 		}
@@ -1019,7 +1341,8 @@ export class Desktop {
 		if (this.alt.down) this.alt.used = true;
 		if (this.grab) {
 			const btn = BTN[ev.button];
-			if (btn !== undefined) this.engine?.pointerButton(this.grab.surf.conn, ev.timeStamp | 0, btn, true);
+			if (this.grab.surf.conn < 0) this.shellPointer(this.grab.surf, "down", x, y, ev.button);
+			else if (btn !== undefined) this.engine?.pointerButton(this.grab.surf.conn, ev.timeStamp | 0, btn, true);
 			this.grab.buttons |= 1 << ev.button;
 			return;
 		}
@@ -1057,7 +1380,8 @@ export class Desktop {
 			case "surface": {
 				const btn = BTN[ev.button];
 				this.enter(t.surf!, t.lx!, t.ly!);
-				if (btn !== undefined) this.engine?.pointerButton(t.surf!.conn, ev.timeStamp | 0, btn, true);
+				if (t.surf!.conn < 0) this.shellPointer(t.surf!, "down", x, y, ev.button);
+				else if (btn !== undefined) this.engine?.pointerButton(t.surf!.conn, ev.timeStamp | 0, btn, true);
 				this.grab = { surf: t.surf!, buttons: 1 << ev.button };
 				return;
 			}
@@ -1080,7 +1404,8 @@ export class Desktop {
 		if (this.drag) { this.endDrag(); return; }
 		if (this.grab) {
 			const btn = BTN[ev.button];
-			if (btn !== undefined && ev.type === "pointerup") this.engine?.pointerButton(this.grab.surf.conn, ev.timeStamp | 0, btn, false);
+			if (this.grab.surf.conn < 0) { if (ev.type === "pointerup") this.shellPointer(this.grab.surf, "up", ev.clientX, ev.clientY, ev.button); }
+			else if (btn !== undefined && ev.type === "pointerup") this.engine?.pointerButton(this.grab.surf.conn, ev.timeStamp | 0, btn, false);
 			this.grab.buttons &= ~(1 << ev.button);
 			if (!this.grab.buttons || ev.type === "pointercancel") {
 				this.grab = null;
@@ -1099,8 +1424,13 @@ export class Desktop {
 		}
 		const s = this.grab?.surf ?? this.entered;
 		const e = this.engine;
-		if (!s || !e) return;
 		const unit = ev.deltaMode === 1 ? 40 : ev.deltaMode === 2 ? 400 : 1;
+		if (s && s.conn < 0) {
+			const sw = this.shellWins.get(`${s.conn}:${s.root}`);
+			sw?.app.wheel(ev.deltaY * unit, x - sw.win.x, y - sw.win.y);
+			return;
+		}
+		if (!s || !e) return;
 		const step = (v: number) => Math.round((v * unit) / 100 * 120);
 		if (ev.deltaY) e.pointerAxis(s.conn, ev.timeStamp | 0, 0, ev.deltaY * unit * 0.4, step(ev.deltaY));
 		if (ev.deltaX) e.pointerAxis(s.conn, ev.timeStamp | 0, 1, ev.deltaX * unit * 0.4, step(ev.deltaX));
@@ -1118,7 +1448,7 @@ export class Desktop {
 		const w = this.focus;
 		if (!e) return;
 		if (pressed) {
-			if (!w) return;
+			if (!w || w.conn < 0) return;
 			e.keyboardLocks(ev.getModifierState("CapsLock"), ev.getModifierState("NumLock"));
 			e.key(w.conn, ev.timeStamp | 0, code, true);
 			this.keysSent.set(code, w.conn);
@@ -1133,7 +1463,7 @@ export class Desktop {
 	private startSwitch(back: boolean): void {
 		const list = [...this.z].reverse();
 		if (!list.length) return;
-		if (!this.switcher) this.switcher = { list, i: back ? list.length - 1 : Math.min(1, list.length - 1) };
+		if (!this.switcher) { this.switchT0 = performance.now(); this.switcher = { list, i: back ? list.length - 1 : Math.min(1, list.length - 1) }; }
 		else this.switcher.i = (this.switcher.i + (back ? -1 : 1) + this.switcher.list.length) % this.switcher.list.length;
 		this.dirty = true;
 	}
@@ -1215,6 +1545,7 @@ export class Desktop {
 		if (down && (ev.ctrlKey && ev.altKey && ev.code === "KeyT")) { const a = this.apps.find((x) => x.id === "foot"); if (a) this.start(a); return; }
 		if (this.menu.open && down) { this.menuKey(ev); return; }
 		if (this.ctx && down && ev.key === "Escape") { this.ctx = null; this.redraw(); return; }
+		if (this.focus && this.focus.conn < 0) { if (down) this.shellWins.get(this.focus.key)?.app.key(ev); return; }
 		if (code === undefined) return;
 		this.sendKey(ev, code, down);
 	}

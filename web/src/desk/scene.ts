@@ -81,6 +81,24 @@ export class Scene {
 	}
 
 	/** A window's surfaces, bottom to top, as Wayland stacks them. */
+	/** A window the desktop draws itself (conn -1, no client): one surface, `tex` at width × height. */
+	adopt(surface: number, appId: string, title: string, width: number, height: number, tex: Tex): Win {
+		const s = this.surf(-1, surface);
+		Object.assign(s, { role: ROLE_TOPLEVEL, root: surface, parent: 0, x: 0, y: 0, lw: width, lh: height, tex });
+		const w = this.ensureWin(-1, surface);
+		Object.assign(w, { appId, title, decorated: true, geo: { x: 0, y: 0, width, height }, mapped: true, order: this.order++ });
+		this.hooks.map(w);
+		return w;
+	}
+
+	/** Closes an adopted window; its texture stays the caller's. */
+	release(w: Win): void {
+		if (!this.wins.has(w.key)) return;
+		this.wins.delete(w.key);
+		this.hooks.unmap(w);
+		this.surfs.delete(k(-1, w.surface));
+	}
+
 	stack(w: Win): Surf[] {
 		const nodes = [...this.surfs.values()].filter((s) => s.conn === w.conn && s.root === w.surface && s.role !== ROLE_CURSOR && s.role !== ROLE_NONE);
 		return stackOrder(nodes, w.surface);
@@ -105,13 +123,18 @@ export class Scene {
 	}
 
 	private drop(s: Surf): void {
-		if (s.tex) this.r.destroy(s.tex);
-		this.surfs.delete(k(s.conn, s.surface));
 		const w = this.wins.get(k(s.conn, s.surface));
 		if (w) {
 			this.wins.delete(w.key);
 			if (w.mapped) this.hooks.unmap(w);
 		}
+		if (s.tex) this.retire(s.tex);
+		this.surfs.delete(k(s.conn, s.surface));
+	}
+
+	/** A texture freed a moment later: a closing window fades out with its last picture. */
+	private retire(t: Tex): void {
+		setTimeout(() => this.r.destroy(t), 400);
 	}
 
 	private commit(ev: CommitEvent): void {
@@ -156,7 +179,7 @@ export class Scene {
 						this.wins.delete(w.key);
 						this.hooks.unmap(w);
 					}
-					if (s.tex) { this.r.destroy(s.tex); s.tex = null; }
+					if (s.tex) { this.retire(s.tex); s.tex = null; }
 				}
 				this.hooks.changed(null);
 				break;
