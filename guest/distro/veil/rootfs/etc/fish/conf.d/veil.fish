@@ -84,6 +84,18 @@ function fish_command_not_found
     $argv
 end
 
+# Debian's names for bat and fd, under the names everyone else uses.
+if command -q batcat; and not command -q bat
+    function bat --wraps batcat
+        batcat $argv
+    end
+end
+if command -q fdfind; and not command -q fd
+    function fd --wraps fdfind
+        fdfind $argv
+    end
+end
+
 function __veil_sudo
     if fish_is_root_user
         $argv

@@ -23,7 +23,7 @@
     { "type": "uptime", "key": "Uptime " },
     { "type": "packages", "key": "Apps   " },
     { "type": "shell", "key": "Shell  " },
-    { "type": "cpu", "key": "CPU    " },
+    { "type": "command", "key": "CPU    ", "text": "echo \"$(nproc) × arm64, emulated\"" },
     { "type": "memory", "key": "Memory " },
     { "type": "disk", "key": "Storage", "folders": "/" },
     "break",

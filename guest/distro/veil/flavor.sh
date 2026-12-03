@@ -2,7 +2,43 @@
 # Copyright (C) 2026 neutro74
 # Sourced by distro/debian/build.sh for the Veil image.
 
-name=veil
+image=veil
 flavor_host=veil
 flavor_shell=/usr/bin/fish
-flavor_packages="fish fastfetch nano"
+# What a computer should come with. An image is read on demand, so a program
+# nobody opens is never downloaded; this list costs build time and hosting,
+# not anyone's boot.
+#   the shell: fish (Veil's setup), fastfetch, editors for beginners
+#   a browser: Chromium (its window opens in about 12 s here, Firefox's in
+#     about a minute), with Mesa's EGL and GLES for the GPU and libva for
+#     video, which it loads but does not depend on
+#   desktop apps: files, text, pictures, PDFs, video and music, a calculator,
+#     archives, and the pieces that make them behave (thumbnails, trash,
+#     opening links), plus fonts with emoji
+#   building things: C and C++, make, CMake, gdb, git, Python with pip and
+#     venv, Rust, Go, Java (Node is from nodejs.org, below)
+#   everyday tools: search, JSON, SQLite, archives, ssh, rsync, downloads
+flavor_packages="fish fastfetch nano micro
+	chromium libegl1 libegl-mesa0 libgles2 libva2 libva-drm2
+	thunar tumbler gvfs xdg-utils mousepad ristretto evince mpv galculator xarchiver
+	fonts-liberation fonts-dejavu-core fonts-noto-color-emoji
+	build-essential cmake pkg-config gdb git python3 python3-pip python3-venv python-is-python3
+	cargo golang-go default-jdk-headless
+	ripgrep fd-find bat tree jq sqlite3 zip p7zip-full rsync openssh-client bind9-dnsutils netcat-openbsd
+	btop ncdu tealdeer yt-dlp"
+flavor_packages=$(echo $flavor_packages)
+flavor_install_timeout=7200
+
+# Node from nodejs.org (Debian's is 20, past its end of life), in /usr/local.
+NODE_VERSION=v24.23.0
+NODE_SHA256=2887a787e600588c0bac69748f8544b5627aff1e6957634225e6f59940297d7b
+flavor_stage() {
+	local t="$dl/node-$NODE_VERSION-linux-arm64.tar.xz" x="$distro_out/veil-node"
+	fetch_verified "https://nodejs.org/dist/$NODE_VERSION/node-$NODE_VERSION-linux-arm64.tar.xz" "$t" "$NODE_SHA256"
+	rm -rf "$x" && mkdir -p "$x"
+	tar -xJf "$t" -C "$x" --strip-components=1 --no-same-owner
+	cp -a "$x/bin" "$x/include" "$x/lib" "$x/share" "$stage/usr/local/"
+	mkdir -p "$stage/usr/local/share/doc/node"
+	cp "$x/LICENSE" "$stage/usr/local/share/doc/node/"
+	rm -rf "$x"
+}

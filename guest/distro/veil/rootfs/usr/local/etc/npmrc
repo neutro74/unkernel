@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 neutro74
+# npm install -g without sudo: global packages go to ~/.local (its bin is on PATH).
+
+prefix=${HOME}/.local

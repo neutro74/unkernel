@@ -84,11 +84,12 @@ here="$guest/distro/debian"
 
 # A flavor (KW_DEBIAN_FLAVOR=DIR, guest/distro/veil): this image under another
 # name, with more packages, DIR/rootfs laid over it and another login shell.
-# DIR/flavor.sh sets name, flavor_packages, flavor_shell and flavor_host.
-name=debian flavor_packages= flavor_shell=/bin/bash flavor_host=unkernel
+# DIR/flavor.sh sets image, flavor_packages, flavor_shell and flavor_host, and
+# may define flavor_stage, run after its files are laid over the tree.
+image=debian flavor_packages= flavor_shell=/bin/bash flavor_host=unkernel
 [ -z "${KW_DEBIAN_FLAVOR:-}" ] || . "$KW_DEBIAN_FLAVOR/flavor.sh"
 
-distro_unpack "$name" DEBIAN   # $stage, $DEBIAN_TARBALL
+distro_unpack "$image" DEBIAN   # $stage, $DEBIAN_TARBALL
 
 # apt (no recommends, no pdiffs, no pty: rootfs/etc/apt/apt.conf.d/90kw,
 # installed below) and debconf: it asks nothing (DEBIAN_FRONTEND=
@@ -212,6 +213,7 @@ printf "127.0.0.1\tlocalhost\n127.0.1.1\t$flavor_host\n::1\tlocalhost ip6-localh
 	{ echo "debian: expected /sbin -> usr/sbin and no /usr/sbin/init" >&2; exit 1; }
 install_tree "$here/rootfs" "$stage"
 [ -z "${KW_DEBIAN_FLAVOR:-}" ] || install_tree "$KW_DEBIAN_FLAVOR/rootfs" "$stage"
+! declare -F flavor_stage >/dev/null || flavor_stage
 chmod 440 "$stage/etc/sudoers.d/kw-user"
 install_common "$stage"
 # wland's relay (pins.sh), for the kw layer's /usr/lib/kw/bin/wland: Wayland
@@ -274,7 +276,7 @@ DEBIAN_PACKAGES="curl wget ca-certificates unzip procps less vim-tiny xz-utils z
 #    identical.
 mktree_opts=(--keep-mtime var/lib/apt/lists)
 kernel="$base_bundle"
-gen=$name-aptgen
+gen=$image-aptgen
 genimage() { (KW_DISTRO_FORMATS=erofs KW_EROFS_COMPRESS=none KW_DISTRO_HINT=0 distro_images "$gen" "$stage" "$DEBIAN_TARBALL" "debian-$DEBIAN_VERSION" "${mktree_opts[@]}") >/dev/null; }
 if [ ! -f "$kernel" ] || ! command -v node >/dev/null; then
 	echo "debian: WARNING: no $kernel (kernel/build.sh base) or no node: the image has no apt cache" \
@@ -323,7 +325,7 @@ else
 	echo "debian: installing $DEBIAN_PACKAGES ($n packages) in the image" >&2
 	genimage
 	u=/run/kw-lower/kw/tmp/upper
-	node "$guest/tools/vm-run.ts" "$kernel" "$distro_out/$gen.erofs" --timeout 900 \
+	node "$guest/tools/vm-run.ts" "$kernel" "$distro_out/$gen.erofs" --timeout "${flavor_install_timeout:-900}" \
 		--get /tmp/kw-pkgs.tar="$distro_out/$gen.pkgs.tar" --get /tmp/kw-gone="$distro_out/$gen.gone" "
 		set -e
 		[ -d $u ]
@@ -407,14 +409,14 @@ mv "$stage/usr/lib/kw-commands.new" "$stage/usr/lib/kw-commands"
 KW_WARM_SCRIPT='apt-cache show bash >/dev/null; apt-cache policy >/dev/null; apt show bash >/dev/null 2>&1; apt-get -s install git >/dev/null; dpkg -l >/dev/null'
 KW_WARM_EXCLUDE='var/lib/apt/lists/* var/cache/apt/*.bin'
 KW_WARM_FILES='usr/lib/apt/methods/http usr/bin/dpkg-deb usr/bin/dpkg-split'
-distro_images "$name" "$stage" "$DEBIAN_TARBALL" "debian-$DEBIAN_VERSION" "${mktree_opts[@]}" "${user_owner[@]}"
+distro_images "$image" "$stage" "$DEBIAN_TARBALL" "debian-$DEBIAN_VERSION" "${mktree_opts[@]}" "${user_owner[@]}"
 # apt in each final image takes the cache as it is: a new one would have
 # been written to the upper layer, with a new mtime.
 if [ -f "$stage/var/cache/apt/srcpkgcache.bin" ]; then
 	for fmt in $KW_DISTRO_FORMATS; do
-		node "$guest/tools/vm-run.ts" "$kernel" "$distro_out/$name.$fmt" --timeout 120 \
+		node "$guest/tools/vm-run.ts" "$kernel" "$distro_out/$image.$fmt" --timeout 120 \
 			'apt-cache policy bash >/dev/null && c=/var/cache/apt/srcpkgcache.bin &&
 			[ "$(stat -c %Y $c)" = "$(stat -c %Y /etc/apt/sources.list.d/debian.sources)" ]' ||
-			{ echo "debian: apt in $name.$fmt does not take its srcpkgcache.bin" >&2; exit 1; }
+			{ echo "debian: apt in $image.$fmt does not take its srcpkgcache.bin" >&2; exit 1; }
 	done
 fi
