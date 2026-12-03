@@ -82,7 +82,13 @@ set -euo pipefail
 umask 022
 here="$guest/distro/debian"
 
-distro_unpack debian DEBIAN   # $stage, $DEBIAN_TARBALL
+# A flavor (KW_DEBIAN_FLAVOR=DIR, guest/distro/veil): this image under another
+# name, with more packages, DIR/rootfs laid over it and another login shell.
+# DIR/flavor.sh sets name, flavor_packages, flavor_shell and flavor_host.
+name=debian flavor_packages= flavor_shell=/bin/bash flavor_host=unkernel
+[ -z "${KW_DEBIAN_FLAVOR:-}" ] || . "$KW_DEBIAN_FLAVOR/flavor.sh"
+
+distro_unpack "$name" DEBIAN   # $stage, $DEBIAN_TARBALL
 
 # apt (no recommends, no pdiffs, no pty: rootfs/etc/apt/apt.conf.d/90kw,
 # installed below) and debconf: it asks nothing (DEBIAN_FRONTEND=
@@ -197,14 +203,15 @@ grep -qx 'rg ripgrep' "$stage/usr/lib/kw-commands" ||
 # --- boot ---------------------------------------------------------------------
 # The hostname (the kw layer's rc sets it from /etc/hostname); DNS comes
 # with the DHCP lease (/usr/lib/kw/udhcpc writes /etc/resolv.conf).
-echo unkernel > "$stage/etc/hostname"
-printf '127.0.0.1\tlocalhost\n127.0.1.1\tunkernel\n::1\tlocalhost ip6-localhost ip6-loopback\n' > "$stage/etc/hosts"
+echo "$flavor_host" > "$stage/etc/hostname"
+printf "127.0.0.1\tlocalhost\n127.0.1.1\t$flavor_host\n::1\tlocalhost ip6-localhost ip6-loopback\n" > "$stage/etc/hosts"
 
 # /sbin/init -> /usr/local/sbin/kw-init (rootfs/usr/sbin/init), poweroff,
 # halt and reboot for it, and the shell's prompt.
 [ -L "$stage/sbin" ] && [ ! -e "$stage/usr/sbin/init" ] && [ ! -L "$stage/usr/sbin/init" ] ||
 	{ echo "debian: expected /sbin -> usr/sbin and no /usr/sbin/init" >&2; exit 1; }
 install_tree "$here/rootfs" "$stage"
+[ -z "${KW_DEBIAN_FLAVOR:-}" ] || install_tree "$KW_DEBIAN_FLAVOR/rootfs" "$stage"
 chmod 440 "$stage/etc/sudoers.d/kw-user"
 install_common "$stage"
 # wland's relay (pins.sh), for the kw layer's /usr/lib/kw/bin/wland: Wayland
@@ -237,7 +244,7 @@ chmod 755 "$stage/usr/lib/kw/xwayland-satellite"
 # starts at boot (the system bus is the package dbus).
 # libxcb-cursor0, libfontconfig1: xwayland-satellite's libraries (with
 # fontconfig's DejaVu fonts, about 7 MiB installed).
-DEBIAN_PACKAGES="curl wget ca-certificates unzip procps less vim-tiny xz-utils zstd iproute2 htop tmux sudo libatomic1 sysv-rc dbus-daemon libxcb-cursor0 libfontconfig1"
+DEBIAN_PACKAGES="curl wget ca-certificates unzip procps less vim-tiny xz-utils zstd iproute2 htop tmux sudo libatomic1 sysv-rc dbus-daemon libxcb-cursor0 libfontconfig1 $flavor_packages"
 # Both are made by the image's own programs: the tree as it is at that
 # point becomes a first image (erofs, uncompressed), which boots on the
 # distroless bundle (guest/tools/vm-run.ts); files come out over exec's
@@ -267,7 +274,7 @@ DEBIAN_PACKAGES="curl wget ca-certificates unzip procps less vim-tiny xz-utils z
 #    identical.
 mktree_opts=(--keep-mtime var/lib/apt/lists)
 kernel="$base_bundle"
-gen=debian-aptgen
+gen=$name-aptgen
 genimage() { (KW_DISTRO_FORMATS=erofs KW_EROFS_COMPRESS=none KW_DISTRO_HINT=0 distro_images "$gen" "$stage" "$DEBIAN_TARBALL" "debian-$DEBIAN_VERSION" "${mktree_opts[@]}") >/dev/null; }
 if [ ! -f "$kernel" ] || ! command -v node >/dev/null; then
 	echo "debian: WARNING: no $kernel (kernel/build.sh base) or no node: the image has no apt cache" \
@@ -378,7 +385,7 @@ printf '\n%s\n%s\n' '# unkernel: the kw profile files in interactive shells that
 	'[ -r /usr/lib/kw/shrc ] && . /usr/lib/kw/shrc' >> "$stage/etc/bash.bashrc"
 # Without sudo (no bundle or node: no packages) every session stays root's.
 if [ -x "$stage/usr/bin/sudo" ]; then
-	install_user "$stage" /bin/bash sudo audio video input users
+	install_user "$stage" "$flavor_shell" sudo audio video input users
 	install_readme "$stage" debian NAME=Debian USERLAND="glibc, GNU coreutils, bash" PKG="apt install" \
 		MIRROR="Debian's" AUTO=KW_AUTO_APT DISTRO=debian REPO=https://github.com/pithings/unkernel
 fi
@@ -400,14 +407,14 @@ mv "$stage/usr/lib/kw-commands.new" "$stage/usr/lib/kw-commands"
 KW_WARM_SCRIPT='apt-cache show bash >/dev/null; apt-cache policy >/dev/null; apt show bash >/dev/null 2>&1; apt-get -s install git >/dev/null; dpkg -l >/dev/null'
 KW_WARM_EXCLUDE='var/lib/apt/lists/* var/cache/apt/*.bin'
 KW_WARM_FILES='usr/lib/apt/methods/http usr/bin/dpkg-deb usr/bin/dpkg-split'
-distro_images debian "$stage" "$DEBIAN_TARBALL" "debian-$DEBIAN_VERSION" "${mktree_opts[@]}" "${user_owner[@]}"
+distro_images "$name" "$stage" "$DEBIAN_TARBALL" "debian-$DEBIAN_VERSION" "${mktree_opts[@]}" "${user_owner[@]}"
 # apt in each final image takes the cache as it is: a new one would have
 # been written to the upper layer, with a new mtime.
 if [ -f "$stage/var/cache/apt/srcpkgcache.bin" ]; then
 	for fmt in $KW_DISTRO_FORMATS; do
-		node "$guest/tools/vm-run.ts" "$kernel" "$distro_out/debian.$fmt" --timeout 120 \
+		node "$guest/tools/vm-run.ts" "$kernel" "$distro_out/$name.$fmt" --timeout 120 \
 			'apt-cache policy bash >/dev/null && c=/var/cache/apt/srcpkgcache.bin &&
 			[ "$(stat -c %Y $c)" = "$(stat -c %Y /etc/apt/sources.list.d/debian.sources)" ]' ||
-			{ echo "debian: apt in debian.$fmt does not take its srcpkgcache.bin" >&2; exit 1; }
+			{ echo "debian: apt in $name.$fmt does not take its srcpkgcache.bin" >&2; exit 1; }
 	done
 fi
