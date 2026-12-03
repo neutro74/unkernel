@@ -28,6 +28,13 @@ flavor_packages="fish fastfetch nano micro foot wl-clipboard
 	btop ncdu tealdeer yt-dlp"
 flavor_packages=$(echo $flavor_packages)
 flavor_install_timeout=7200
+# The warm set (guest/lib/image.sh) beyond apt's: what opening the terminal,
+# files and the editor reads (their libraries, fish, fonts), fetched in one
+# go after boot instead of a request per file. Not Chromium (hundreds of MiB).
+flavor_warm_script='fish -i -c exit </dev/null >/dev/null 2>&1; fastfetch >/dev/null 2>&1; fc-list >/dev/null;
+	for f in $(fc-match -f "%{file}\n" monospace; fc-match -f "%{file}\n" sans-serif; fc-match -f "%{file}\n" emoji); do cat "$f" >/dev/null; done;
+	foot --version >/dev/null; thunar --version >/dev/null 2>&1; mousepad --version >/dev/null 2>&1; micro -version >/dev/null; nano --version >/dev/null'
+flavor_warm_exclude='usr/lib/chromium/*'
 
 # Node from nodejs.org (Debian's is 20, past its end of life), in /usr/local.
 NODE_VERSION=v24.23.0

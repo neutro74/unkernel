@@ -1,0 +1,33 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 neutro74
+
+### BEGIN INIT INFO
+# Provides:          veil-completions
+# Required-Start:    $local_fs
+# Required-Stop:
+# Default-Start:     2
+# Default-Stop:
+# Short-Description: fish's completions from the man pages, in the background
+### END INIT INFO
+# fish would build completions from every man page at each user's first
+# interactive start (a Python job of minutes on an emulated CPU, in the way of
+# the first terminal). Here it is a service: once per machine, and again after
+# apt adds man pages, two minutes after boot at the lowest CPU and disk
+# priority, into a folder every user's fish reads (/etc/fish/conf.d/veil.fish).
+D=/var/cache/fish/generated_completions
+case "$1" in
+start)
+	command -v python3 >/dev/null 2>&1 || exit 0
+	[ -d "$D" ] && [ ! /usr/share/man/man1 -nt "$D" ] && exit 0
+	(
+		sleep 120
+		rm -rf "$D.new" && mkdir -p "$D.new" &&
+			nice -n 19 ionice -c 3 python3 -B /usr/share/fish/tools/create_manpage_completions.py --manpath --directory "$D.new" &&
+			rm -rf "$D" && mv "$D.new" "$D"
+	) </dev/null >/dev/null 2>&1 &
+	;;
+stop | restart | force-reload | status) ;;
+*) echo "usage: $0 start" >&2; exit 3 ;;
+esac
+exit 0

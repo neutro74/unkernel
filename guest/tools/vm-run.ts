@@ -19,7 +19,7 @@
 // --trace FILE writes the image reads of the boot and SCRIPT to FILE, one
 // "OFFSET LENGTH" line each (bytes, in the order the guest made them);
 // SCRIPT then starts once the console shows the shell's prompt (output
-// ending in "# ", "$ " or the distros' "⇒ "), so that the trace holds a
+// ending in "# ", "$ ", the distros' "⇒ " or Veil's "› "), so that the trace holds a
 // whole boot whatever the timing.
 // A failed run prints the end of the console, and on a guest booted with
 // systemd also `systemctl --failed`, its jobs and the boot's journal.
@@ -68,8 +68,8 @@ if (trace) {
 	};
 }
 // The console shell's prompt (--trace): the end of the output, without
-// escape sequences (CSI, and OSC ended by BEL or ST, as systemd sends
-// them), is "# ", "$ " or "⇒ ".
+// escape sequences (CSI, character set choices, keypad modes, and OSC ended by BEL or
+// ST, as systemd and fish send them) and carriage returns, is "# ", "$ ", "⇒ " or Veil's "› ".
 let tail = "", prompted = () => {};
 const prompt = new Promise<void>((r) => (prompted = r));
 const dec = new TextDecoder();
@@ -80,7 +80,7 @@ const onOutput = (b: Uint8Array) => {
 	consoleEnd = (consoleEnd + t).slice(-6000);
 	if (!trace) return;
 	tail = (tail + t).slice(-2048);
-	if (/[#$⇒] $/.test(tail.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?!]*[A-Za-z]/g, ""))) prompted();
+	if (/[#$⇒›] $/.test(tail.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[()][0-9A-Za-z]|\x1b[=>78]|\r/g, ""))) prompted();
 };
 const vm = await createKernel({
 	kernel: module, memoryMiB: mem, distro, log: () => {}, onOutput, shm,

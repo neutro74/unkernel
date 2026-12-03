@@ -331,7 +331,21 @@ else
 		n=$((n + 1))
 	done < "$distro_out/$gen.uris"
 	echo "debian: installing $DEBIAN_PACKAGES ($n packages) in the image" >&2
-	if host_install; then
+	# The install's result (the tar of what it wrote, and what it removed) is
+	# kept in $image-install-cache and used again while its key holds: the
+	# exact package files (the .uris, from the baked lists), the packages
+	# asked for and the base tarball. A change to the image's own files does
+	# not redo it (dpkg runs over them with --force-confold, so their
+	# conffiles stay theirs); KW_DEBIAN_REINSTALL=1 does.
+	cache="$distro_out/$image-install-cache"
+	key=$({ cat "$distro_out/$gen.uris"; echo "$DEBIAN_PACKAGES"; basename "$DEBIAN_TARBALL"; } | sha256sum | cut -d' ' -f1)
+	cached=0
+	if [ "${KW_DEBIAN_REINSTALL:-0}" != 1 ] && [ "$(cat "$cache/key" 2>/dev/null)" = "$key" ] && [ -f "$cache/pkgs.tar" ] && [ -f "$cache/gone" ]; then
+		echo "debian: the same install as the last build ($cache): used again" >&2
+		ln -f "$cache/pkgs.tar" "$distro_out/$gen.pkgs.tar"
+		ln -f "$cache/gone" "$distro_out/$gen.gone"
+		cached=1
+	elif host_install; then
 		# On the host: a copy of the tree (reflinked where the filesystem can) in
 		# a user namespace (no root needed), its programs run by QEMU's arm64
 		# emulator through binfmt_misc, on every core. What the install wrote
@@ -406,6 +420,12 @@ else
 		rm -f "$distro_out/$gen.data"
 	fi
 	fi
+	if [ "$cached" = 0 ]; then
+		rm -rf "$cache" && mkdir -p "$cache"
+		ln -f "$distro_out/$gen.pkgs.tar" "$cache/pkgs.tar"
+		ln -f "$distro_out/$gen.gone" "$cache/gone"
+		echo "$key" > "$cache/key"
+	fi
 	rm -rf "$archives"
 	while read -r p; do rm -rf "${stage:?}/${p#./}"; done < "$distro_out/$gen.gone"
 	tar -xpf "$distro_out/$gen.pkgs.tar" -C "$stage" --no-same-owner
@@ -474,6 +494,20 @@ mv "$stage/usr/lib/kw-commands.new" "$stage/usr/lib/kw-commands"
 KW_WARM_SCRIPT='apt-cache show bash >/dev/null; apt-cache policy >/dev/null; apt show bash >/dev/null 2>&1; apt-get -s install git >/dev/null; dpkg -l >/dev/null'
 KW_WARM_EXCLUDE='var/lib/apt/lists/* var/cache/apt/*.bin'
 KW_WARM_FILES='usr/lib/apt/methods/http usr/bin/dpkg-deb usr/bin/dpkg-split'
+KW_WARM_SCRIPT="$KW_WARM_SCRIPT${flavor_warm_script:+; $flavor_warm_script}"
+KW_WARM_EXCLUDE="$KW_WARM_EXCLUDE${flavor_warm_exclude:+ $flavor_warm_exclude}"
+# Fontconfig's caches, built against the font directories' times in the image:
+# mktree.py gives directories the upstream epoch, and fontconfig takes a cache
+# whose directory's time differs for stale, so every first use rescanned the
+# fonts (seconds, emulated) into ~/.cache/fontconfig.
+if [ -x "$stage/usr/bin/fc-cache" ]; then
+	host_install || { echo "debian: fontconfig's caches need the host install's qemu-user and user namespaces" >&2; exit 1; }
+	fc_epoch=$(python3 -I -c 'import sys, tarfile; print(max(m.mtime for m in tarfile.open(sys.argv[1])))' "$DEBIAN_TARBALL")
+	for d in usr/share/fonts usr/local/share/fonts; do
+		[ ! -d "$stage/$d" ] || find "$stage/$d" -type d -exec touch -h -d "@$fc_epoch" {} +
+	done
+	hostns chroot "$stage" /usr/bin/fc-cache -s -f
+fi
 distro_images "$image" "$stage" "$DEBIAN_TARBALL" "debian-$DEBIAN_VERSION" "${mktree_opts[@]}" "${user_owner[@]}"
 # apt in each final image takes the cache as it is: a new one would have
 # been written to the upper layer, with a new mtime.

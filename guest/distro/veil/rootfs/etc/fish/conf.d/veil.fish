@@ -26,6 +26,14 @@ end
 
 status is-interactive; or return
 
+# Completions from the man pages come from a service (/etc/init.d/veil-completions),
+# once per machine: not fish's own job at each user's first start, which would
+# take minutes of the emulated CPU just as the first terminal opens.
+contains /var/cache/fish/generated_completions $fish_complete_path
+or set -a fish_complete_path /var/cache/fish/generated_completions
+set -q __fish_cache_dir; and not test -d $__fish_cache_dir/generated_completions
+and mkdir -p $__fish_cache_dir/generated_completions 2>/dev/null
+
 set -g fish_greeting
 set -g fish_color_command white --bold
 set -g fish_color_param normal
