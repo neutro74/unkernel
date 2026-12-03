@@ -28,6 +28,7 @@ flavor_packages="fish fastfetch nano micro
 	btop ncdu tealdeer yt-dlp"
 flavor_packages=$(echo $flavor_packages)
 flavor_install_timeout=7200
+flavor_build_disk=16G
 
 # Node from nodejs.org (Debian's is 20, past its end of life), in /usr/local.
 NODE_VERSION=v24.23.0

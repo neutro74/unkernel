@@ -324,9 +324,19 @@ else
 	done < "$distro_out/$gen.uris"
 	echo "debian: installing $DEBIAN_PACKAGES ($n packages) in the image" >&2
 	genimage
-	u=/run/kw-lower/kw/tmp/upper
-	node "$guest/tools/vm-run.ts" "$kernel" "$distro_out/$gen.erofs" --timeout "${flavor_install_timeout:-900}" \
-		--get /tmp/kw-pkgs.tar="$distro_out/$gen.pkgs.tar" --get /tmp/kw-gone="$distro_out/$gen.gone" "
+	# The installed files and their tar are kept in the guest's memory, unless
+	# the flavor asks for a build disk (flavor_build_disk, a size for truncate:
+	# more than fits in memory): then the overlay's upper layer and the tar are
+	# on that disk, and the tar is read back out of it with debugfs.
+	u=/run/kw-lower/kw/tmp/upper out=/tmp vmdisk=() gets=(--get /tmp/kw-pkgs.tar="$distro_out/$gen.pkgs.tar")
+	if [ -n "${flavor_build_disk:-}" ]; then
+		rm -f "$distro_out/$gen.data"
+		truncate -s "$flavor_build_disk" "$distro_out/$gen.data"
+		mke2fs -q -t ext4 -L kwdata -F "$distro_out/$gen.data"
+		u=/data/distros/$image/upper out=/data vmdisk=(--data "$distro_out/$gen.data" --mem 2048) gets=()
+	fi
+	node "$guest/tools/vm-run.ts" "$kernel" "$distro_out/$gen.erofs" --timeout "${flavor_install_timeout:-900}" "${vmdisk[@]}" \
+		"${gets[@]}" --get /tmp/kw-gone="$distro_out/$gen.gone" "
 		set -e
 		[ -d $u ]
 		touch /tmp/kw-stamp
@@ -339,8 +349,13 @@ else
 		find . -mindepth 1 -cnewer /tmp/kw-stamp -type c | sort > /tmp/kw-gone
 		find . -mindepth 1 -cnewer /tmp/kw-stamp ! -type c ! -path './var/log/*' \\
 			! -path ./var/cache/ldconfig/aux-cache ! -path ./var/lib/dbus/machine-id ! -path './var/cache/apt/*' ! -path './kw-debs*' | sort > /tmp/kw-list
-		tar -cf /tmp/kw-pkgs.tar --no-recursion --numeric-owner -T /tmp/kw-list" ||
+		tar -cf $out/kw-pkgs.tar --no-recursion --numeric-owner -T /tmp/kw-list" ||
 		{ echo "debian: installing $DEBIAN_PACKAGES in the image failed" >&2; exit 1; }
+	if [ -n "${flavor_build_disk:-}" ]; then
+		debugfs -R "dump /kw-pkgs.tar $distro_out/$gen.pkgs.tar" "$distro_out/$gen.data" 2>/dev/null
+		[ -s "$distro_out/$gen.pkgs.tar" ] || { echo "debian: no kw-pkgs.tar on the build disk" >&2; exit 1; }
+		rm -f "$distro_out/$gen.data"
+	fi
 	rm -rf "$archives"
 	while read -r p; do rm -rf "${stage:?}/${p#./}"; done < "$distro_out/$gen.gone"
 	tar -xpf "$distro_out/$gen.pkgs.tar" -C "$stage" --no-same-owner
