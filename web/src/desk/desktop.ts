@@ -65,7 +65,7 @@ const inside = (r: Rect, x: number, y: number) => x >= r.x && y >= r.y && x < r.
 const now = () => Math.floor(performance.now());
 /** 0..1 eased out (cubic): fast, then settling. */
 const ease = (x: number) => 1 - Math.pow(1 - Math.min(1, Math.max(0, x)), 3);
-const OPEN_MS = 220, CLOSE_MS = 160, MIN_MS = 240, MENU_MS = 200, MENU_OUT_MS = 120, POP_MS = 130, MORPH_MS = 260;
+const OPEN_MS = 220, CLOSE_MS = 160, MIN_MS = 240, MENU_MS = 200, MENU_OUT_MS = 120, POP_MS = 130, MORPH_MS = 260, TIP_DELAY = 450, TIP_MS = 110;
 
 /** A closed window's last picture, fading out. */
 interface Ghost {
@@ -113,7 +113,12 @@ export class Desktop {
 	private tiled = new Map<string, number>();
 	private sentPos = new Map<string, string>();
 	private fade = new Map<string, number>();
-	private menu = { open: false, query: "", cat: "Favorites", sel: 0, scroll: 0 };
+	private menu = { open: false, query: "", cat: "Favorites", sel: 0, scroll: 0, keys: false };
+	// The hovered button's tooltip: shown TIP_DELAY after the pointer settles, at once while another was just showing.
+	private tipT0 = 0;
+	private tipUntil = 0;
+	private tipTimer = 0;
+	private tipShowing = false;
 	private ctx: { x: number; y: number; items: MenuItem[] } | null = null;
 	private switcher: { list: Win[]; i: number } | null = null;
 	private ghosts: Ghost[] = [];
@@ -594,7 +599,8 @@ export class Desktop {
 		const menuMoving = t - this.menuAnim.t0 < (this.menuAnim.open ? MENU_MS : MENU_OUT_MS);
 		const ctxMoving = !!this.ctx && t - this.ctxT0 < POP_MS;
 		// One more redraw once they stop, so the last frame drawn is the settled one.
-		const overlayMoving = menuMoving || ctxMoving;
+		const tipMoving = !!this.hover && t - this.tipT0 >= TIP_DELAY && t - this.tipT0 < TIP_DELAY + TIP_MS;
+		const overlayMoving = menuMoving || ctxMoving || tipMoving;
 		if (overlayMoving || this.overlayMoving) { this.overlay.dirty = true; animating = true; }
 		this.overlayMoving = overlayMoving;
 		if (this.switcher && t - this.switchT0 < POP_MS) animating = true;
@@ -798,7 +804,9 @@ export class Desktop {
 			g.restore();
 		}
 		const tip = this.hits.find((h) => h.id === this.hover)?.tip;
-		if (tip && !this.ctx && !this.menu.open) this.drawTip(g, tip);
+		const ta = ease((performance.now() - this.tipT0 - TIP_DELAY) / TIP_MS);
+		this.tipShowing = !!tip && !this.ctx && !this.menu.open && ta > 0;
+		if (this.tipShowing) { g.globalAlpha = ta; this.drawTip(g, tip!); g.globalAlpha = 1; }
 	}
 
 	private button(g: Ctx, h: Hit, radius = 8): boolean {
@@ -980,7 +988,7 @@ export class Desktop {
 			const ry = top + i * rowH - m.scroll;
 			if (ry + rowH < top || ry > top + bodyH) return;
 			const hit: Hit = { id: `app:${a.id}`, x: lx, y: ry, w: lw, h: rowH - 2, act: (ev) => { if (ev.button === 2) this.appMenu(a, ev); else this.start(a); } };
-			if (m.sel === i && (m.query || this.hover === "")) { g.fillStyle = C.press; g.beginPath(); g.roundRect(hit.x, hit.y, hit.w, hit.h, 9); g.fill(); }
+			if (m.sel === i && (m.query || m.keys)) { g.fillStyle = C.press; g.beginPath(); g.roundRect(hit.x, hit.y, hit.w, hit.h, 9); g.fill(); }
 			this.button(g, { ...hit, y: Math.max(ry, top), h: Math.min(ry + rowH - 2, top + bodyH) - Math.max(ry, top) }, 9);
 			const icon = this.iconFor(a);
 			if (icon) g.drawImage(icon, lx + 10, ry + 9, 30, 30);
@@ -1120,7 +1128,7 @@ export class Desktop {
 	toggleMenu(open = !this.menu.open): void {
 		if (this.kiosk || open === this.menu.open) return;
 		// Closing keeps what it showed, so it fades out as it was; opening starts fresh.
-		this.menu = open ? { open, query: "", sel: 0, scroll: 0, cat: "Favorites" } : { ...this.menu, open };
+		this.menu = open ? { open, query: "", sel: 0, scroll: 0, cat: "Favorites", keys: false } : { ...this.menu, open };
 		this.menuAnim = { t0: performance.now(), open };
 		this.ctx = null;
 		this.redraw();
@@ -1243,6 +1251,11 @@ export class Desktop {
 		const prev = this.hover;
 		this.hover = id;
 		if (prev.startsWith("t:") || id.startsWith("t:")) for (const l of this.titles.values()) l.dirty = true;
+		const now = performance.now();
+		if (this.tipShowing) this.tipUntil = now + 400;
+		clearTimeout(this.tipTimer);
+		this.tipT0 = now - (now < this.tipUntil ? TIP_DELAY + TIP_MS : 0);
+		if (this.hits.find((h) => h.id === id)?.tip && now >= this.tipUntil) this.tipTimer = window.setTimeout(() => this.redraw(), TIP_DELAY);
 		this.redraw();
 	}
 
@@ -1295,8 +1308,17 @@ export class Desktop {
 	}
 
 	private overlayAt(x: number, y: number): Hit | undefined {
-		for (let i = this.hits.length - 1; i >= 0; i--) if (inside(this.hits[i]!, x, y)) return this.hits[i];
-		return undefined;
+		let exact: Hit | undefined;
+		for (let i = this.hits.length - 1; i >= 0 && !exact; i--) if (inside(this.hits[i]!, x, y)) exact = this.hits[i];
+		if (exact?.act) return exact;
+		// The few px between two buttons (taskbar, menu categories) count as the nearer one, so hovering across them never drops.
+		let best = exact, bd = 5;
+		for (const h of this.hits) {
+			if (!h.act) continue;
+			const d = Math.max(h.x - x, x - (h.x + h.w), 0) + Math.max(h.y - y, y - (h.y + h.h), 0);
+			if (d < bd) { bd = d; best = h; }
+		}
+		return best;
 	}
 
 	private overlayShown(): boolean {
@@ -1317,6 +1339,7 @@ export class Desktop {
 			return;
 		}
 		const h = this.overlayShown() ? this.overlayAt(x, y) : undefined;
+		if (this.menu.keys && (ev.movementX || ev.movementY)) { this.menu.keys = false; this.redraw(); }
 		if (h && h.id !== "menu" && h.id !== "ctx") { this.enter(null, 0, 0); this.setHover(h.act || h.tip ? h.id : ""); this.setCursor("default"); return; }
 		if (h) { this.enter(null, 0, 0); this.setHover(""); return; }
 		const t = this.windowAt(x, y);
@@ -1503,8 +1526,8 @@ export class Desktop {
 			const a = apps[m.sel];
 			if (a) this.start(a);
 			else if (m.query) { const q = m.query.replace(/'/g, `'\\''`); this.toggleMenu(false); this.hooks.run(`fish -C 'search ${q}'`, true); }
-		} else if (ev.key === "ArrowDown") { m.sel = Math.min(apps.length - 1, m.sel + 1); this.scrollTo(); }
-		else if (ev.key === "ArrowUp") { m.sel = Math.max(0, m.sel - 1); this.scrollTo(); }
+		} else if (ev.key === "ArrowDown") { m.sel = Math.min(apps.length - 1, m.sel + 1); m.keys = true; this.scrollTo(); }
+		else if (ev.key === "ArrowUp") { m.sel = Math.max(0, m.sel - 1); m.keys = true; this.scrollTo(); }
 		else if (ev.key === "Backspace") { m.query = ev.ctrlKey ? "" : m.query.slice(0, -1); m.sel = 0; m.scroll = 0; }
 		else if (ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey) { m.query += ev.key; m.sel = 0; m.scroll = 0; this.hover = ""; }
 		this.redraw();
