@@ -338,7 +338,9 @@ else
 		# (changed after a stamp) and what it removed come out as from the
 		# guest's upper layer below. KW_DEBIAN_INSTALL=vm installs in the guest.
 		w="$distro_out/$gen.host"
-		hostns rm -rf "$w"
+		# A copy whose install finished (installed) is used again: the steps
+		# after it can fail without costing the install.
+		[ -f "$w/installed" ] && [ "$(cat "$w/installed")" = "$DEBIAN_PACKAGES" ] || hostns rm -rf "$w"
 		mkdir -p "$w"
 		echo "debian: (on the host, through qemu-aarch64)" >&2
 		cat > "$w/install.sh" <<-EOF
@@ -350,21 +352,23 @@ else
 		hostns bash -c '
 			set -e
 			w=$1 stage=$2 out=$3 gone=$4
-			cp -a --reflink=auto "$stage" "$w/m"
-			mount -t proc proc "$w/m/proc"
-			mount --rbind /dev "$w/m/dev"
-			mount -t tmpfs tmpfs "$w/m/tmp"
-			touch "$w/stamp"
-			chroot "$w/m" /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 DEBIAN_FRONTEND=noninteractive HOME=/root \
-				sh -s < "$w/install.sh" > "$w/log" 2>&1 || { tail -40 "$w/log"; exit 1; }
-			umount "$w/m/tmp" "$w/m/proc"
-			umount -R "$w/m/dev"
+			if [ ! -f "$w/installed" ]; then
+				cp -a --reflink=auto "$stage" "$w/m"
+				mount -t proc proc "$w/m/proc"
+				mount --rbind /dev "$w/m/dev"
+				mount -t tmpfs tmpfs "$w/m/tmp"
+				touch "$w/stamp"
+				chroot "$w/m" /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 DEBIAN_FRONTEND=noninteractive HOME=/root \
+					sh -s < "$w/install.sh" > "$w/log" 2>&1 || { tail -40 "$w/log"; exit 1; }
+				umount -l "$w/m/tmp" "$w/m/proc" "$w/m/dev"
+				echo "$5" > "$w/installed"
+			fi
 			comm -23 <(cd "$stage" && find . -mindepth 1 | sort) <(cd "$w/m" && find . -mindepth 1 | sort) > "$gone"
 			cd "$w/m"
-			find . -mindepth 1 -cnewer "$w/stamp" ! -path "./var/log/*" ! -path ./var/cache/ldconfig/aux-cache \
+			find . -mindepth 1 -cnewer "$w/stamp" ! -path "./dev/*" ! -path "./proc/*" ! -path "./var/log/*" ! -path ./var/cache/ldconfig/aux-cache \
 				! -path ./var/lib/dbus/machine-id ! -path "./var/cache/apt/*" ! -path "./kw-debs*" ! -path "./tmp/*" | sort > "$w/list"
 			tar -cf "$out" --no-recursion --numeric-owner -T "$w/list"
-		' _ "$w" "$stage" "$distro_out/$gen.pkgs.tar" "$distro_out/$gen.gone" ||
+		' _ "$w" "$stage" "$distro_out/$gen.pkgs.tar" "$distro_out/$gen.gone" "$DEBIAN_PACKAGES" ||
 			{ echo "debian: installing $DEBIAN_PACKAGES on the host failed" >&2; exit 1; }
 		hostns rm -rf "$w"
 	else

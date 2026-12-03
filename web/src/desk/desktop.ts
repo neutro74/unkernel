@@ -440,6 +440,9 @@ export class Desktop {
 			l.size(f.w, TITLE, d);
 			l.update((g) => this.drawTitle(g, w, f.w, rad));
 			r.image(l.tex, f.x * d, f.y * d, f.w * d, TITLE * d, { alpha });
+		} else if (!w.fullscreen && w.geo.x === 0 && w.geo.y === 0) {
+			// An app that draws its own frame but no shadow (GTK 3 without a compositor's blessing): the desktop's.
+			r.drawShadow(w.x * d, w.y * d, w.geo.width * d, w.geo.height * d, (square ? 0 : 6) * d, (this.focus === w ? 24 : 14) * d, (this.focus === w ? 0.45 : 0.3) * alpha, 6 * d);
 		}
 		const ox = w.x - w.geo.x, oy = w.y - w.geo.y;
 		for (const s of this.scene.stack(w)) {
