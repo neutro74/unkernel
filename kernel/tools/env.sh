@@ -57,7 +57,7 @@ fetch_verified() {
 		return 0
 	fi
 	mkdir -p "$(dirname "$file")"
-	curl -fL --retry 3 -o "$file.part" "$url"
+	curl -fL --retry 5 --retry-all-errors --retry-delay 2 -o "$file.part" "$url"
 	if ! echo "$sum  $file.part" | sha256sum -c --status; then
 		echo "checksum mismatch for $url (expected $sum, got $(sha256sum "$file.part" | cut -d' ' -f1))" >&2
 		rm -f "$file.part"
