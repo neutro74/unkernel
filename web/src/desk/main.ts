@@ -13,6 +13,7 @@
 // shared folder (shared-fs.ts) at ~/Shared. It tells the
 // page that framed it {veilVm: "ready" | "off" | "error", detail?}.
 import "@fontsource-variable/geist";
+import "@fontsource-variable/geist-mono";
 import { distros, kernelSmpUrl, kernelUrl } from "virtual:unkernel-kernel";
 import { createEngine, createStreamLink, type Engine } from "wland/engine";
 import wasmUrl from "wland/wland.wasm?url";
@@ -23,6 +24,7 @@ import type { DiskSpec, NetSpec } from "../sdk.ts";
 import { gpuSource, handleSource } from "../wayland/buffers.ts";
 import { WAYLAND_PORT } from "../wayland.ts";
 import { launch, linuxName, listApps, loadIcons, renameUser } from "./apps.ts";
+import { BootScreen } from "./bootscreen.ts";
 import { Desktop } from "./desktop.ts";
 import { Renderer } from "./gl.ts";
 import { Store, STORE_APP, storeIcon } from "./store.ts";
@@ -36,6 +38,7 @@ const log = (line: string) => { console.log(line); };
 const say = (s: string) => { status.textContent = s; };
 const tell = (state: string, detail?: string, image?: Blob) => { if (parent !== window) parent.postMessage({ veilVm: state, detail, image }, location.origin); };
 
+const boot = new BootScreen();
 const r = new Renderer(canvas);
 let vm: KernelHandle | null = null;
 const desk = new Desktop(r, canvas, {
@@ -80,7 +83,7 @@ const isolated = globalThis.crossOriginIsolated === true;
 const cpus = Number(params.get("cpus")) || (isolated && kernelSmpUrl ? Math.min(4, Math.max(1, hw >> 2)) : 1);
 const name = params.get("distro") ?? "veil";
 const distro = distros.find((d: { name: string }) => d.name === name) ?? distros.find((d: { name: string }) => d.name === "debian");
-if (!distro) { tell("error", `no ${name} image in this build`); throw new Error(`no ${name} image in this build`); }
+if (!distro) { tell("error", `no ${name} image in this build`); boot.fail(`no ${name} image in this build`); throw new Error(`no ${name} image in this build`); }
 const imageBase = hash.get("image");
 const distroUrl = imageBase ? new URL(distro.url.split("/").pop()!, imageBase).href : new URL(distro.url, location.href).href;
 
@@ -127,8 +130,7 @@ const account = linuxName(hash.get("user") ?? params.get("user") ?? "");
 const fullName = (hash.get("name") ?? "").replace(/[:,=\n]/g, " ").trim().slice(0, 64);
 desk.userName = account || "user";
 
-say("Starting Veil Linux…");
-addEventListener("unhandledrejection", (e) => tell("error", String(e.reason?.message ?? e.reason)));
+addEventListener("unhandledrejection", (e) => { const why = String(e.reason?.message ?? e.reason); tell("error", why); boot.fail(why); });
 vm = await createKernel({
 	kernel: cpus > 1 ? kernelSmpUrl! : kernelUrl,
 	cpus: cpus > 1 ? cpus : undefined,
@@ -145,10 +147,9 @@ vm = await createKernel({
 	shm: true,
 	net,
 	log,
-	onOutput: () => {},
+	onOutput: boot.output,
+	onProgress: boot.progress,
 });
-say("");
-status.hidden = true;
 
 // wland: one relay connection at a time; a new one (the relay restarted) gets a fresh compositor.
 const listener = vm.vsock!.listen(WAYLAND_PORT);
@@ -170,10 +171,14 @@ desk.output();
 engine.start();
 
 tell("ready");
+// The guest answering: the system is up.
 if (account) await renameUser(vm, account, fullName).catch((e) => log(`[desk] account: ${e}`));
+else await vm.exec("true", []).catch(() => {});
+boot.set(cli ? "Opening the terminal" : "Starting the desktop", "", 0.9);
 void vm.exec("sh", ["-c", '[ -d /media/shared ] && { [ -e "$HOME/Shared" ] || [ -L "$HOME/Shared" ] || ln -s /media/shared "$HOME/Shared"; }'], { user: 1000 }).catch(() => {});
 if (cli) {
 	void launch(vm, "foot").catch((e) => log(`[desk] terminal: ${e}`));
+	const shown = setInterval(() => { if ([...desk.scene.wins.values()].some((w) => w.mapped)) { clearInterval(shown); boot.done(); } }, 100);
 	Object.assign(globalThis, { veil: { vm, desk, engine } });
 	await new Promise(() => {});
 }
@@ -193,5 +198,6 @@ const refresh = async () => {
 };
 desk.addShellApp(STORE_APP, await storeIcon(Math.round(64 * Math.min(devicePixelRatio || 1, 2))), () => new Store({ vm: vm!, apps: () => desk.apps, open: (a) => desk.start(a), refresh, log }));
 await refresh();
+boot.done();
 setInterval(refresh, 60_000);
 Object.assign(globalThis, { veil: { vm, desk, engine, refresh } });
