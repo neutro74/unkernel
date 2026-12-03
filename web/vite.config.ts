@@ -179,7 +179,7 @@ export default defineConfig({
 	// the pages' bundles are a part of it).
 	environments: {
 		client: { build: { license: { fileName: BUNDLED_LICENSES } } },
-		pages: { consumer: "client", build: { rollupOptions: { input: { profile: path.join(import.meta.dirname, "profile.html"), "smp-probe": path.join(import.meta.dirname, "smp-probe.html"), "jit-probe": path.join(import.meta.dirname, "jit-probe.html") } } } },
+		pages: { consumer: "client", build: { rollupOptions: { input: { profile: path.join(import.meta.dirname, "profile.html"), "smp-probe": path.join(import.meta.dirname, "smp-probe.html"), "jit-probe": path.join(import.meta.dirname, "jit-probe.html"), desktop: path.join(import.meta.dirname, "desktop.html") } } } },
 	},
 	// The SDK's worker mode (?worker=1): js/web/worker.ts starts a module worker.
 	worker: { format: "es" },
@@ -218,7 +218,7 @@ export default defineConfig({
 			configureServer(server) {
 				server.middlewares.use((req, res, next) => {
 					const url = (req.url ?? "").split("?")[0]!;
-					if (url !== "/profile.html" && url !== "/smp-probe.html" && url !== "/jit-probe.html") return next();
+					if (url !== "/profile.html" && url !== "/smp-probe.html" && url !== "/jit-probe.html" && url !== "/desktop.html") return next();
 					readFile(path.join(import.meta.dirname, url.slice(1)), "utf8")
 						.then((html) => server.transformIndexHtml(url, html))
 						.then((html) => {

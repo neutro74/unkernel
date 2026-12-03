@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 neutro74
+// The guest's installed apps, from their .desktop files, for the start
+// menu and the taskbar: names, categories, how to start them, and their
+// icons (read from the icon themes as SVG or PNG and decoded here).
+import type { KernelHandle } from "../sdk.ts";
+
+export interface App {
+	id: string;
+	name: string;
+	generic: string;
+	comment: string;
+	exec: string;
+	icon: string;
+	terminal: boolean;
+	categories: string[];
+	wmClass: string;
+	keywords: string;
+}
+
+export const CATEGORIES: [string, string[]][] = [
+	["Internet", ["Network", "WebBrowser", "Email", "Chat"]],
+	["Development", ["Development", "IDE", "Programming"]],
+	["Graphics", ["Graphics", "Photography", "Viewer"]],
+	["Multimedia", ["AudioVideo", "Audio", "Video", "Player"]],
+	["Office", ["Office", "TextEditor", "WordProcessor", "Spreadsheet"]],
+	["Games", ["Game"]],
+	["System", ["System", "Settings", "TerminalEmulator", "Monitor", "FileManager"]],
+	["Utilities", ["Utility", "Accessories", "Archiving", "Calculator"]],
+];
+
+export function categoryOf(a: App): string {
+	for (const [name, keys] of CATEGORIES) if (a.categories.some((c) => keys.includes(c))) return name;
+	return "Utilities";
+}
+
+const LIST_SH = `for f in /usr/share/applications/*.desktop /usr/local/share/applications/*.desktop "$HOME"/.local/share/applications/*.desktop; do [ -r "$f" ] && printf '\\n@@FILE %s\\n' "$f" && cat "$f"; done`;
+
+function parse(out: string): App[] {
+	const apps = new Map<string, App>();
+	for (const chunk of out.split("\n@@FILE ").slice(1)) {
+		const nl = chunk.indexOf("\n");
+		const path = chunk.slice(0, nl);
+		const id = path.slice(path.lastIndexOf("/") + 1).replace(/\.desktop$/, "");
+		const kv: Record<string, string> = {};
+		let inEntry = false;
+		for (const line of chunk.slice(nl + 1).split("\n")) {
+			if (line.startsWith("[")) { inEntry = line.trim() === "[Desktop Entry]"; continue; }
+			if (!inEntry) continue;
+			const eq = line.indexOf("=");
+			if (eq > 0) kv[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+		}
+		if (kv.Type !== "Application" || kv.NoDisplay === "true" || kv.Hidden === "true" || !kv.Exec || !kv.Name) continue;
+		if (kv.OnlyShowIn && !/(^|;)(Veil|X-Veil)(;|$)/.test(kv.OnlyShowIn)) continue;
+		apps.set(id, {
+			id,
+			name: kv["Name[en_US]"] ?? kv["Name[en]"] ?? kv.Name,
+			generic: kv["GenericName[en]"] ?? kv.GenericName ?? "",
+			comment: kv["Comment[en]"] ?? kv.Comment ?? "",
+			exec: kv.Exec.replace(/%[fFuUdDnNickvm]/g, "").replace(/%%/g, "%").trim(),
+			icon: kv.Icon ?? "",
+			terminal: kv.Terminal === "true",
+			categories: (kv.Categories ?? "").split(";").filter(Boolean),
+			wmClass: kv.StartupWMClass ?? "",
+			keywords: (kv.Keywords ?? "").replace(/;/g, " "),
+		});
+	}
+	return [...apps.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+export async function listApps(vm: KernelHandle): Promise<App[]> {
+	const r = await vm.exec("sh", ["-c", LIST_SH]);
+	return parse(String(r.stdout));
+}
+
+const ICON_SH = `t=$(ls -d /usr/share/icons/*/ 2>/dev/null | sed 's:/$::')
+for n in "$@"; do
+	p=
+	case $n in
+	/*) [ -f "$n" ] && p=$n ;;
+	*) for d in /usr/share/icons/hicolor/scalable/apps /usr/share/icons/hicolor/256x256/apps /usr/share/icons/hicolor/128x128/apps /usr/share/icons/hicolor/96x96/apps /usr/share/icons/hicolor/64x64/apps /usr/share/icons/hicolor/48x48/apps $(for x in $t; do echo $x/scalable/apps $x/256x256/apps $x/48x48/apps; done) /usr/share/pixmaps; do
+		for e in svg png; do [ -f "$d/$n.$e" ] && { p=$d/$n.$e; break 2; }; done
+	done ;;
+	esac
+	[ -n "$p" ] && printf '@@ICON %s %s\\n' "$n" "\${p##*.}" && base64 -w0 "$p" && echo
+done`;
+
+/** Icon name → a decoded image, `size` px square (device px). Missing names map to null. */
+export async function loadIcons(vm: KernelHandle, names: string[], size: number): Promise<Map<string, ImageBitmap | null>> {
+	const out = new Map<string, ImageBitmap | null>(names.map((n) => [n, null]));
+	if (!names.length) return out;
+	const r = await vm.exec("sh", ["-c", ICON_SH, "sh", ...names]);
+	const lines = String(r.stdout).split("\n");
+	await Promise.all(lines.map(async (line, i) => {
+		if (!line.startsWith("@@ICON ")) return;
+		const [, name, ext] = line.split(" ");
+		const b64 = lines[i + 1];
+		if (!name || !b64) return;
+		try {
+			const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+			const blob = new Blob([bytes], { type: ext === "svg" ? "image/svg+xml" : "image/png" });
+			const img = new Image();
+			img.src = URL.createObjectURL(blob);
+			await img.decode();
+			URL.revokeObjectURL(img.src);
+			out.set(name, await createImageBitmap(img, { resizeWidth: size, resizeHeight: size, resizeQuality: "high" }));
+		} catch { /* an icon that does not decode stays missing */ }
+	}));
+	return out;
+}
+
+const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+
+/** Starts an app in the guest's Wayland session, detached; terminal apps in foot. */
+export async function launch(vm: KernelHandle, cmd: string, terminal = false): Promise<void> {
+	const run = terminal ? `foot -e sh -c ${q(cmd)}` : cmd;
+	await vm.exec("sh", ["-lc", `setsid -f sh -c ${q(run)} >/dev/null 2>&1 </dev/null`]);
+}
+
+/** Does this app own a window with this app id (Wayland's app id is usually the .desktop file's name)? */
+export function appFor(apps: App[], appId: string): App | undefined {
+	if (!appId) return undefined;
+	const id = appId.toLowerCase();
+	return apps.find((a) => a.id.toLowerCase() === id)
+		?? apps.find((a) => a.wmClass.toLowerCase() === id)
+		?? apps.find((a) => a.id.toLowerCase().endsWith("." + id) || id.endsWith("." + a.id.toLowerCase()))
+		?? apps.find((a) => a.exec.split(/\s+/)[0]!.split("/").pop()!.toLowerCase() === id);
+}
+
+export function search(apps: App[], query: string): App[] {
+	const t = query.trim().toLowerCase();
+	if (!t) return apps;
+	const score = (a: App) => {
+		const n = a.name.toLowerCase();
+		if (n.startsWith(t)) return 0;
+		if (n.split(/\s+/).some((w) => w.startsWith(t))) return 1;
+		if (n.includes(t)) return 2;
+		if (`${a.generic} ${a.keywords} ${a.id}`.toLowerCase().includes(t)) return 3;
+		if (a.comment.toLowerCase().includes(t)) return 4;
+		return 9;
+	};
+	return apps.map((a) => [a, score(a)] as const).filter(([, s]) => s < 9).sort((x, y) => x[1] - y[1]).map(([a]) => a);
+}

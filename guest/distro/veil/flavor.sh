@@ -18,7 +18,7 @@ flavor_shell=/usr/bin/fish
 #   building things: C and C++, make, CMake, gdb, git, Python with pip and
 #     venv, Rust, Go, Java (Node is from nodejs.org, below)
 #   everyday tools: search, JSON, SQLite, archives, ssh, rsync, downloads
-flavor_packages="fish fastfetch nano micro
+flavor_packages="fish fastfetch nano micro foot wl-clipboard
 	chromium libegl1 libegl-mesa0 libgles2 libva2 libva-drm2
 	thunar tumbler gvfs xdg-utils mousepad ristretto evince mpv galculator xarchiver
 	fonts-liberation fonts-dejavu-core fonts-noto-color-emoji
@@ -28,7 +28,6 @@ flavor_packages="fish fastfetch nano micro
 	btop ncdu tealdeer yt-dlp"
 flavor_packages=$(echo $flavor_packages)
 flavor_install_timeout=7200
-flavor_build_disk=16G
 
 # Node from nodejs.org (Debian's is 20, past its end of life), in /usr/local.
 NODE_VERSION=v24.23.0

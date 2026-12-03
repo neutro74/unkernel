@@ -1,0 +1,21 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: MIT -->
+<!-- Copyright (C) 2026 neutro74 -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Veil Linux</title>
+<link rel="icon" href="data:,">
+<style>
+	html, body { margin: 0; height: 100%; background: #0c0d12; overflow: hidden; user-select: none; -webkit-user-select: none; }
+	#screen { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; outline: none; touch-action: none; }
+	#status { position: fixed; left: 50%; bottom: 96px; transform: translateX(-50%); color: #9c9eb0; font: 450 13px "Geist Variable", system-ui, sans-serif; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="screen" tabindex="0"></canvas>
+<div id="status"></div>
+<script type="module" src="/src/desk/main.ts"></script>
+</body>
+</html>
