@@ -4,7 +4,8 @@
 // several CPUs where the page is cross-origin isolated), takes wland's
 // relay on vsock (the guest's Wayland apps), and runs the desktop
 // (desktop.ts) in one canvas. URL options: ?cpus=N, ?mem=MiB, ?distro=NAME,
-// ?wisp=URL (the network's relay), ?data=0 (no saved disk). Opened by Veil:
+// ?wisp=URL (the network's relay), ?data=0 (no saved disk), ?profile (guest
+// instruction samples, read with veil.vm.profile()). Opened by Veil:
 // #relay=WSS-URL&key=KEY&carrier=MODULE-URL (its relay, with the HTTPS
 // carrier raced against the WebSocket; in the hash, so never sent anywhere),
 // &user=USERNAME&name=DISPLAY-NAME (the account in Linux is named after it),
@@ -23,7 +24,7 @@ import { acquireDiskLock } from "../data.ts";
 import type { DiskSpec, NetSpec } from "../sdk.ts";
 import { gpuSource, handleSource } from "../wayland/buffers.ts";
 import { WAYLAND_PORT } from "../wayland.ts";
-import { launch, linuxName, listApps, loadIcons, renameUser } from "./apps.ts";
+import { launch, linuxName, listApps, loadIcons, prestart, renameUser } from "./apps.ts";
 import { BootScreen } from "./bootscreen.ts";
 import { Desktop } from "./desktop.ts";
 import { Renderer } from "./gl.ts";
@@ -149,6 +150,7 @@ vm = await createKernel({
 	log,
 	onOutput: boot.output,
 	onProgress: boot.progress,
+	...(params.has("profile") ? { profile: true } : {}),
 });
 
 // wland: one relay connection at a time; a new one (the relay restarted) gets a fresh compositor.
@@ -199,5 +201,6 @@ const refresh = async () => {
 desk.addShellApp(STORE_APP, await storeIcon(Math.round(64 * Math.min(devicePixelRatio || 1, 2))), () => new Store({ vm: vm!, apps: () => desk.apps, open: (a) => desk.start(a), refresh, log }));
 await refresh();
 boot.done();
+setTimeout(() => void prestart(vm!).catch((e) => log(`[desk] prestart: ${e}`)), 4000);
 setInterval(refresh, 60_000);
 Object.assign(globalThis, { veil: { vm, desk, engine, refresh } });

@@ -101,7 +101,7 @@ export class Renderer {
 
 	constructor(canvas: HTMLCanvasElement) {
 		this.canvas = canvas;
-		const gl = canvas.getContext("webgl2", { alpha: false, premultipliedAlpha: true, antialias: false, depth: false, stencil: false, desynchronized: true });
+		const gl = canvas.getContext("webgl2", { alpha: false, premultipliedAlpha: true, antialias: false, depth: false, stencil: false });
 		if (!gl) throw new Error("This browser has no WebGL2, which the desktop needs.");
 		this.gl = gl;
 		this.rect = this.program(FS_RECT, ["u_rect", "u_res", "u_uv", "u_color", "u_border", "u_shape"]);

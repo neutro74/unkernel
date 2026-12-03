@@ -148,10 +148,34 @@ export async function loadIcons(vm: KernelHandle, names: string[], size: number)
 
 const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
-/** Starts an app in the guest's Wayland session, detached; terminal apps in foot. */
+/**
+ * Starts an app in the guest's Wayland session, detached; terminal apps in foot. A terminal is a window of foot's
+ * server (prestart()) where it runs, which opens in a fraction of a second, else a foot of its own.
+ */
 export async function launch(vm: KernelHandle, cmd: string, terminal = false): Promise<void> {
-	const run = terminal ? `foot -e sh -c ${q(cmd)}` : cmd;
-	await vm.exec("sh", ["-lc", `setsid -f sh -c ${q(run)} >/dev/null 2>&1 </dev/null`], { user: UID });
+	let run = terminal ? `foot -e sh -c ${q(cmd)}` : cmd;
+	const foot = /^foot(\s|$)/.exec(run);
+	if (foot) run = `footclient --app-id=foot${run.slice(4)} || ${run}`;
+	await vm.exec("sh", ["-lc", `${BUS}setsid -f sh -c ${q(run)} >/dev/null 2>&1 </dev/null`], { user: UID });
+}
+
+/** The session's D-Bus (prestart() starts it), for what runs in the session. */
+const BUS = 'r=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}; [ -S "$r/bus" ] && export DBUS_SESSION_BUS_ADDRESS="unix:path=$r/bus"; ';
+
+/**
+ * The apps opened most, started ahead in the background at a low priority, so that their windows open quickly:
+ * the session's D-Bus, foot's server (each terminal is then a footclient) and Thunar's daemon. Starting either
+ * is most of the second or more an emulated CPU takes to open its first window.
+ */
+export async function prestart(vm: KernelHandle): Promise<void> {
+	const sh = `r=\${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+[ -S "$r/bus" ] || dbus-daemon --session --fork --address="unix:path=$r/bus" >/dev/null 2>&1
+${BUS}
+pgrep -u "$(id -u)" -f '^foot --server' >/dev/null || setsid -f nice -n 10 foot --server >/dev/null 2>&1 </dev/null
+[ -n "$DBUS_SESSION_BUS_ADDRESS" ] && command -v thunar >/dev/null && ! pgrep -u "$(id -u)" -x thunar >/dev/null &&
+	setsid -f nice -n 10 thunar --daemon >/dev/null 2>&1 </dev/null
+exit 0`;
+	await vm.exec("sh", ["-lc", sh], { user: UID });
 }
 
 /** Does this app own a window with this app id (Wayland's app id is usually the .desktop file's name)? */
