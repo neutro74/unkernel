@@ -1,0 +1,294 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (C) 2026 neutro74 */
+/* Veil's base styles (shroud src/app.css), for the VeilOS desktop's shell. */
+:root {
+  --bg: #0c0d12;
+  --bg2: #13141c;
+  --surface: #15161e;
+  --surface2: #1c1d27;
+  --raised: #242533;
+  --line: rgba(225, 228, 255, 0.075);
+  --text: #e9e9f1;
+  --muted: #9c9eb0;
+  --faint: #62647a;
+  --accent: #a9b2ff;
+  --onAccent: #0c0d14;
+  --radius: 14px;
+  --r-sm: calc(var(--radius) * 0.55);
+  --r-md: calc(var(--radius) * 0.75);
+  --font: 'Geist Variable', ui-sans-serif, system-ui, sans-serif;
+  --mono: 'Geist Mono Variable', ui-monospace, monospace;
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --spring: cubic-bezier(0.34, 1.4, 0.5, 1);
+  --glide: cubic-bezier(0.32, 0.72, 0, 1);
+  --t-fast: 140ms;
+  --t: 240ms;
+  --t-slow: 420ms;
+  color-scheme: dark;
+}
+
+:root[data-scheme='light'] {
+  color-scheme: light;
+}
+
+:root[data-motion='reduced'] {
+  --t-fast: 80ms;
+  --t: 120ms;
+  --t-slow: 160ms;
+  --spring: var(--ease);
+}
+
+:root[data-motion='none'] *,
+:root[data-motion='none'] *::before,
+:root[data-motion='none'] *::after {
+  transition-duration: 0s !important;
+  animation-duration: 0s !important;
+}
+
+:root[data-font='system'] {
+  --font: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 13.5px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+}
+
+#shell {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 10;
+}
+#shell :where(button, input, a, [role='menu'], .pe) {
+  pointer-events: auto;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+
+input,
+textarea,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+::selection {
+  background: var(--accent-soft);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 2px;
+}
+
+/* Veil's scrollbars: a thin rounded thumb with no track, hidden until the area under the pointer can
+   scroll, a little firmer under the pointer and while dragging. */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+  background: transparent;
+}
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+::-webkit-scrollbar-button {
+  display: none;
+}
+::-webkit-scrollbar-thumb {
+  min-height: 40px;
+  min-width: 40px;
+  border: 3px solid transparent;
+  border-radius: 99px;
+  background: transparent padding-box;
+}
+:hover::-webkit-scrollbar-thumb {
+  background-color: color-mix(in srgb, var(--text) 12%, transparent);
+}
+::-webkit-scrollbar-thumb:hover {
+  border-width: 2px;
+  background-color: color-mix(in srgb, var(--text) 24%, transparent);
+}
+::-webkit-scrollbar-thumb:active {
+  border-width: 2px;
+  background-color: color-mix(in srgb, var(--text) 36%, transparent);
+}
+
+.icon-btn {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--r-sm);
+  color: var(--muted);
+  transition:
+    background var(--t-fast) var(--ease),
+    color var(--t-fast) var(--ease),
+    transform var(--t) var(--spring);
+}
+.icon-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.icon-btn:active {
+  transform: scale(0.9);
+  background: var(--press);
+}
+.icon-btn:disabled {
+  opacity: 0.35;
+  pointer-events: none;
+}
+.icon-btn.on {
+  color: var(--accent);
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: var(--r-sm);
+  background: var(--surface2);
+  border: 1px solid var(--line);
+  font-weight: 500;
+  transition:
+    background var(--t-fast) var(--ease),
+    transform var(--t) var(--spring),
+    border-color var(--t-fast);
+}
+.btn:hover {
+  background: var(--raised);
+}
+.btn:active {
+  transform: scale(0.96);
+}
+.btn.primary {
+  background: var(--accent);
+  color: var(--onAccent);
+  border-color: transparent;
+}
+.btn.primary:hover {
+  filter: brightness(1.07);
+}
+.btn.danger {
+  color: #ff8f8f;
+}
+
+.field {
+  height: 34px;
+  padding: 0 11px;
+  border-radius: var(--r-sm);
+  background: var(--surface2);
+  border: 1px solid var(--line);
+  outline: none;
+  transition:
+    border-color var(--t-fast),
+    box-shadow var(--t-fast);
+}
+.field:focus {
+  border-color: var(--accent-ring);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.kbd {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  background: var(--surface2);
+}
+
+.favicon {
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  flex: none;
+  object-fit: contain;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+}
+
+.tip {
+  position: fixed;
+  z-index: 2147483600;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 340px;
+  padding: 5px 9px;
+  border-radius: 7px;
+  background: var(--raised);
+  color: var(--text);
+  border: 1px solid var(--line);
+  box-shadow: 0 6px 20px -6px rgba(0, 0, 0, 0.5);
+  font-size: 12px;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(-3px) scale(0.97);
+  transition:
+    opacity 120ms var(--ease),
+    transform 160ms var(--ease);
+}
+.tip[data-side='left'] {
+  transform: translateX(4px) scale(0.97);
+}
+.tip[data-side='right'] {
+  transform: translateX(-4px) scale(0.97);
+}
+.tip[data-side='above'] {
+  transform: translateY(3px) scale(0.97);
+}
+.tip.on {
+  opacity: 1;
+  transform: none;
+}
+.tip > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tip-keys {
+  flex: none;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--muted);
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--hover);
+}

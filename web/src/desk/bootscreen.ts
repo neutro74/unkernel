@@ -19,7 +19,7 @@ export class BootScreen {
 	private partial = "";
 	private init = false;
 	private dec = new TextDecoder();
-	private stage = "Starting Veil Linux";
+	private stage = "Starting VeilOS";
 	private detail = "";
 	private failed = false;
 	private shown = 0;
@@ -72,7 +72,7 @@ export class BootScreen {
 	}
 
 	fail(why: string): void {
-		this.set("Veil Linux couldn't start", why);
+		this.set("VeilOS couldn't start", why);
 		this.failed = true;
 	}
 
@@ -123,7 +123,7 @@ export class BootScreen {
 		g.textBaseline = "alphabetic";
 		g.fillStyle = C.text;
 		g.font = font(22, 600);
-		g.fillText("Veil Linux", cx, top + s + 36);
+		g.fillText("VeilOS", cx, top + s + 36);
 
 		// The bar, and the stage under it.
 		const bw = Math.min(260, w - 80), by = top + s + 58;

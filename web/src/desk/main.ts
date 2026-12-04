@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 neutro74
-// desktop.html: Veil Linux with its desktop. Boots the Veil image (on
+// desktop.html: VeilOS with its desktop. Boots the Veil image (on
 // several CPUs where the page is cross-origin isolated), takes wland's
 // relay on vsock (the guest's Wayland apps), and runs the desktop
 // (desktop.ts) in one canvas. URL options: ?cpus=N, ?mem=MiB, ?distro=NAME,
@@ -9,10 +9,12 @@
 // #relay=WSS-URL&key=KEY&carrier=MODULE-URL (its relay, with the HTTPS
 // carrier raced against the WebSocket; in the hash, so never sent anywhere),
 // &user=USERNAME&name=DISPLAY-NAME (the account in Linux is named after it),
+// &theme=dark|light|system&accent=ID-OR-HEX (Veil's look, which the shell follows),
 // &image=URL (the folder its disk images are served from), &mode=cli (a
 // terminal only: its own saved disk, no desktop). Every machine mounts the
 // shared folder (shared-fs.ts) at ~/Shared. It tells the
-// page that framed it {veilVm: "ready" | "off" | "error", detail?}.
+// page that framed it {veilVm: "ready" | "off" | "error" | "cmd", detail?} ("cmd": its tray's Veil menu, detail a
+// HostCmd), and hears {veilVmShot} (send a picture) and {veilVmFull: boolean} (it shows this full screen).
 import "@fontsource-variable/geist";
 import "@fontsource-variable/geist-mono";
 import { distros, kernelSmpUrl, kernelUrl } from "virtual:unkernel-kernel";
@@ -24,11 +26,14 @@ import { acquireDiskLock } from "../data.ts";
 import type { DiskSpec, NetSpec } from "../sdk.ts";
 import { gpuSource, handleSource } from "../wayland/buffers.ts";
 import { WAYLAND_PORT } from "../wayland.ts";
-import { launch, linuxName, listApps, loadIcons, prestart, renameUser } from "./apps.ts";
+import { launch, linuxName, listApps, loadIcons, prestart, renameUser, SETTINGS_APP } from "./apps.ts";
 import { BootScreen } from "./bootscreen.ts";
 import { Desktop } from "./desktop.ts";
 import { Renderer } from "./gl.ts";
 import { Store, STORE_APP, storeIcon } from "./store.ts";
+import { hostTheme } from "./shell/host.ts";
+import { mountShell } from "./shell/mount.ts";
+import { guest, shell } from "./shell/state.svelte.ts";
 import { sharedFs } from "./shared-fs.ts";
 
 const params = new URLSearchParams(location.search);
@@ -39,17 +44,25 @@ const log = (line: string) => { console.log(line); };
 const say = (s: string) => { status.textContent = s; };
 const tell = (state: string, detail?: string, image?: Blob) => { if (parent !== window) parent.postMessage({ veilVm: state, detail, image }, location.origin); };
 
+const hostMode = hash.get("theme");
+if (hostMode === "dark" || hostMode === "light" || hostMode === "system") hostTheme.mode = hostMode;
+hostTheme.accent = hash.get("accent");
+
+addEventListener("online", () => { desk.online = true; desk.sync(); });
+addEventListener("offline", () => { desk.online = false; desk.sync(); });
 const boot = new BootScreen();
 const r = new Renderer(canvas);
 let vm: KernelHandle | null = null;
 const desk = new Desktop(r, canvas, {
 	launch: (app) => { if (vm) void launch(vm, app.exec, app.terminal).catch((e) => log(`launch ${app.id}: ${e}`)); },
 	run: (cmd, terminal) => { if (vm) void launch(vm, cmd, terminal).catch((e) => log(`run: ${e}`)); },
-	power: (what) => { if (what === "restart") location.reload(); else { void vm?.stop?.(); say("Veil Linux is off. Reload the page to start it again."); status.hidden = false; tell("off"); } },
+	power: (what) => { if (what === "restart") location.reload(); else { void vm?.stop?.(); say("VeilOS is off. Reload the page to start it again."); status.hidden = false; tell("off"); } },
 	log,
+	...(parent !== window ? { host: (cmd: string) => tell("cmd", cmd) } : {}),
 });
 const cli = (hash.get("mode") ?? params.get("mode")) === "cli";
 desk.kiosk = cli;
+mountShell(() => desk.themed());
 await document.fonts.load('500 13px "Geist Variable"').catch(() => {});
 desk.resize();
 canvas.focus();
@@ -67,7 +80,11 @@ requestAnimationFrame(loop);
 
 // A picture of the screen for the page that framed it (its machine's card), 640 px wide. Drawn on the spot and
 // taken in the same task (the canvas keeps no drawing buffer), as a hidden frame gets no animation frames.
-addEventListener("message", (e) => { if (e.source === parent && e.origin === location.origin && e.data?.veilVmShot) void shot(); });
+addEventListener("message", (e) => {
+	if (e.source !== parent || e.origin !== location.origin) return;
+	if (e.data?.veilVmShot) void shot();
+	if (typeof e.data?.veilVmFull === "boolean") { desk.hostFull = e.data.veilVmFull; desk.redraw(); }
+});
 async function shot(): Promise<void> {
 	desk.redraw();
 	desk.render(performance.now());
@@ -77,6 +94,12 @@ async function shot(): Promise<void> {
 	c.getContext("2d")!.drawImage(bmp, 0, 0, w, h);
 	bmp.close();
 	tell("shot", undefined, await c.convertToBlob({ type: "image/webp", quality: 0.82 }));
+}
+
+// Dev only: ?preview shows the desktop with sample apps and no machine, for work on the shell.
+if (import.meta.env.DEV && params.has("preview")) {
+	await (await import("./preview.ts")).preview(desk, boot, log);
+	await new Promise(() => {});
 }
 
 const hw = navigator.hardwareConcurrency || 2;
@@ -106,7 +129,7 @@ if (params.get("data") !== "0" && typeof indexedDB !== "undefined") {
 		const est = await navigator.storage.estimate?.().catch(() => undefined);
 		const gib = Math.min(64, dataSizeCap(est));
 		disks.push({ kind: "data", template: "bundled", mode: "persistent", backend, name: diskName, size: gib * 1073741824, optional: true } as DiskSpec);
-	} else log("[desk] another tab has Veil Linux open: this one keeps its changes in memory");
+	} else log("[desk] another tab has VeilOS open: this one keeps its changes in memory");
 }
 
 // The network: Veil's relay when Veil opens it (the WebSocket and the HTTPS carrier raced), else ?wisp=.
@@ -130,6 +153,8 @@ if (location.hash) history.replaceState(null, "", location.pathname + location.s
 const account = linuxName(hash.get("user") ?? params.get("user") ?? "");
 const fullName = (hash.get("name") ?? "").replace(/[:,=\n]/g, " ").trim().slice(0, 64);
 desk.userName = account || "user";
+shell.fullName = fullName;
+shell.info = { cpus, memMiB: memMiB, isolated, saved: disks.length > 0, cli };
 
 addEventListener("unhandledrejection", (e) => { const why = String(e.reason?.message ?? e.reason); tell("error", why); boot.fail(why); });
 vm = await createKernel({
@@ -172,6 +197,11 @@ desk.scene.engine = engine;
 desk.output();
 engine.start();
 
+guest.exec = async (cmd, args, opts) => {
+	const r = await vm!.exec(cmd, args, opts);
+	const text = (v: unknown) => (typeof v === "string" ? v : v ? new TextDecoder().decode(v as Uint8Array) : "");
+	return { stdout: text(r.stdout), stderr: text(r.stderr), exitCode: r.exitCode ?? -1 };
+};
 tell("ready");
 // The guest answering: the system is up.
 if (account) await renameUser(vm, account, fullName).catch((e) => log(`[desk] account: ${e}`));
@@ -198,6 +228,7 @@ const refresh = async () => {
 		log(`[desk] apps: ${e}`);
 	}
 };
+desk.addSheet(SETTINGS_APP, "settings");
 desk.addShellApp(STORE_APP, await storeIcon(Math.round(64 * Math.min(devicePixelRatio || 1, 2))), () => new Store({ vm: vm!, apps: () => desk.apps, open: (a) => desk.start(a), refresh, log }));
 await refresh();
 boot.done();

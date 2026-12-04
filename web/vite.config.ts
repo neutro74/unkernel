@@ -54,6 +54,7 @@ import { copyFile, mkdir, readFile, rm, stat, utimes, writeFile } from "node:fs/
 import path from "node:path";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
+import { svelte } from "@sveltejs/vite-plugin-svelte";
 import { defineConfig, type Plugin } from "vite";
 import { nitro } from "nitro/vite";
 import { pageSource, servedName } from "./scripts/kernel.ts";
@@ -253,6 +254,8 @@ export default defineConfig({
 		},
 		...(wlandPkg ? [wlandPkgPlugin(wlandPkg)] : []),
 		react(),
+		// The VeilOS desktop's shell (src/desk/shell), in Veil's own components.
+		svelte({ include: ["src/desk/shell/**/*.svelte"] }),
 		tailwindcss(),
 		nitro({
 			...(wlandPkg ? { buildDir: path.join(wlandLocal, "build"), output: { dir: path.join(wlandLocal, "output") } } : {}),

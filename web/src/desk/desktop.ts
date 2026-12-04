@@ -1,41 +1,45 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 neutro74
-// Veil's desktop: a window manager and shell drawn into one canvas. The
-// guest's apps are textures (scene.ts); the taskbar, start menu, window
-// frames and menus are the shell's own canvases (ui.ts Layer). Nothing
-// here is DOM but the canvas, so nothing on screen can be selected.
+// VeilOS's desktop: the window manager. The guest's apps are textures
+// (scene.ts) drawn with their frames into one canvas; everything around
+// them (the dock, the launcher, quick settings, menus, notifications,
+// Settings) is the shell (shell/, Svelte, in Veil's own components), which
+// this keeps current through shell/state.svelte.ts and which asks it for
+// things through `act`.
 //
-// Layout: a taskbar along the bottom (start button, pinned and running
-// apps, tray, clock), a start menu above its left end (search,
-// categories, apps), title bars for apps that let the desktop draw them,
-// and snapping to the screen's edges. Alt is the desktop's key: tapped
-// alone it opens the start menu; with Tab it switches windows, with the
-// arrows it snaps, maximizes and minimizes, with F4 it closes, and Alt+drag
-// moves a window from anywhere in it (Alt+right-drag resizes).
+// Windows open in the middle, snap to the screen's edges (half screen) and
+// top (maximized), and minimize into their dock entry. Alt is the
+// desktop's key: tapped alone it opens the launcher; with Tab it switches
+// windows, with the arrows it snaps, maximizes and minimizes, with F4 it
+// closes, and Alt+drag moves a window from anywhere in it (Alt+right-drag
+// resizes).
 import { EDGE_BOTTOM, EDGE_LEFT, EDGE_RIGHT, EDGE_TOP, ROLE_POPUP, inRegion, type Engine } from "wland/engine";
-import { appFor, categoryOf, CATEGORIES, search, type App } from "./apps.ts";
+import { appFor, search, type App } from "./apps.ts";
 import type { Renderer, Swizzle, Tex } from "./gl.ts";
 import { EVDEV } from "./keys.ts";
+import { onPref, prefs } from "./prefs.svelte.ts";
 import { Scene, type Surf, type Win } from "./scene.ts";
+import * as L from "lucide";
+import { bitmapUrl, glyphSvg, hasVeilIcon, veilIconBitmap, veilIconUrl } from "./shell/icons.ts";
+import { act, closePopovers, openMenu, shell, type DockItem, type MenuItem, type Sheet } from "./shell/state.svelte.ts";
 import { C, fit, font, glyph, Layer, rgba, wallpaper, type Glyph } from "./ui.ts";
 
-const TB = 52;
-const TITLE = 38;
-const RADIUS = 10;
+/** The taskbar along the bottom: windows maximize above it. */
+export const DOCK = 52;
+const TITLE = 40;
+const RADIUS = 12;
 const GRIP = 6;
-const MENU_W = 640;
 const BTN: Record<number, number> = { 0: 0x110, 1: 0x112, 2: 0x111, 3: 0x113, 4: 0x114 };
 const PINS_KEY = "veil-desk-pins";
-const DEFAULT_PINS = ["foot", "thunar", "chromium", "org.xfce.mousepad", "veil-store"];
+const DEFAULT_PINS = ["chromium", "thunar", "foot", "org.xfce.mousepad", "veil-store", "veil-settings"];
 
 type Ctx = OffscreenCanvasRenderingContext2D;
+const svg = (n: L.IconNode) => glyphSvg(n, 16);
 type Rect = { x: number; y: number; w: number; h: number };
-type Hit = Rect & { id: string; act?: (e: PointerEvent) => void; tip?: string; cursor?: string };
 type Drag =
 	| { kind: "move"; win: Win; dx: number; dy: number; moved: boolean }
 	| { kind: "resize"; win: Win; edges: number; sx: number; sy: number; w: number; h: number; right: number; bottom: number };
 type Entry = { key: string; app?: App; wins: Win[]; title: string };
-type MenuItem = { label: string; act: () => void; danger?: boolean } | null;
 
 /** An app the desktop draws itself, in a window of its own (the Store): its content is a canvas the desktop uploads. */
 export interface ShellApp {
@@ -59,13 +63,17 @@ export interface DesktopHooks {
 	run(cmd: string, terminal?: boolean): void;
 	power(what: "restart" | "shutdown"): void;
 	log(line: string): void;
+	/** The page this desktop is framed in (Veil), when there is one: its menu, back to its list, full screen, restart, off. */
+	host?(cmd: HostCmd): void;
 }
+
+export type HostCmd = "shards" | "machines" | "fullscreen" | "restart" | "off";
 
 const inside = (r: Rect, x: number, y: number) => x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h;
 const now = () => Math.floor(performance.now());
 /** 0..1 eased out (cubic): fast, then settling. */
 const ease = (x: number) => 1 - Math.pow(1 - Math.min(1, Math.max(0, x)), 3);
-const OPEN_MS = 220, CLOSE_MS = 160, MIN_MS = 240, MENU_MS = 200, MENU_OUT_MS = 120, POP_MS = 130, MORPH_MS = 260, TIP_DELAY = 450, TIP_MS = 110;
+const OPEN_MS = 240, CLOSE_MS = 170, MIN_MS = 280, POP_MS = 140, MORPH_MS = 280;
 
 /** A closed window's last picture, fading out. */
 interface Ghost {
@@ -80,10 +88,12 @@ export class Desktop {
 	readonly scene: Scene;
 	engine: Engine | null = null;
 	/** The guest's apps and the desktop's own (shell apps), for the menu and the taskbar. */
-	get apps(): App[] { return [...this.guestApps, ...[...this.shellApps.values()].map((x) => x.app)]; }
+	get apps(): App[] { return [...this.guestApps, ...[...this.shellApps.values()].map((x) => x.app), ...this.sheets.keys()]; }
 	set apps(a: App[]) { this.guestApps = a; this.redraw(); }
 	private guestApps: App[] = [];
 	private shellApps = new Map<string, { app: App; make: () => ShellApp }>();
+	/** Apps that are the shell's sheets (Settings): opening one shows it over the desktop. */
+	private sheets = new Map<App, Exclude<Sheet, null>>();
 	private shellWins = new Map<string, { app: ShellApp; win: Win; layer: Layer }>();
 	private shellSeq = 0;
 	icons = new Map<string, ImageBitmap | null>();
@@ -91,6 +101,8 @@ export class Desktop {
 	userName = "user";
 	/** Terminal only: no taskbar or menu, each window full screen, and a terminal again when the last one closes. */
 	kiosk = false;
+	/** The framing page shows this machine full screen. */
+	hostFull = false;
 
 	private W = 0;
 	private H = 0;
@@ -99,10 +111,9 @@ export class Desktop {
 	private z: Win[] = [];
 	private focus: Win | null = null;
 	private wall: Tex | null = null;
-	private overlay: Layer;
 	private switchLayer: Layer;
 	private titles = new Map<string, Layer>();
-	private hits: Hit[] = [];
+	/** The title bar button under the pointer ("t:KEY:PART"). */
 	private hover = "";
 	private ptr = { x: -1, y: -1 };
 	private entered: Surf | null = null;
@@ -113,13 +124,6 @@ export class Desktop {
 	private tiled = new Map<string, number>();
 	private sentPos = new Map<string, string>();
 	private fade = new Map<string, number>();
-	private menu = { open: false, query: "", cat: "Favorites", sel: 0, scroll: 0, keys: false };
-	// The hovered button's tooltip: shown TIP_DELAY after the pointer settles, at once while another was just showing.
-	private tipT0 = 0;
-	private tipUntil = 0;
-	private tipTimer = 0;
-	private tipShowing = false;
-	private ctx: { x: number; y: number; items: MenuItem[] } | null = null;
 	private switcher: { list: Win[]; i: number } | null = null;
 	private ghosts: Ghost[] = [];
 	private minAnim = new Map<string, { t0: number; on: boolean }>();
@@ -129,9 +133,11 @@ export class Desktop {
 	private shown = new Map<string, { f: Rect; gw: number; gh: number }>();
 	/** Apps started and not yet showing a window: the busy cursor, and a pulsing taskbar entry. */
 	private launching = new Map<string, { app: App; t0: number }>();
-	private menuAnim = { t0: -1e9, open: false };
-	private ctxT0 = 0;
-	private overlayMoving = false;
+	/** Icons as the shell shows them (URLs), and the frames' bitmaps of VeilOS's own icons. */
+	private iconUrls = new Map<string, string>();
+	private veilBitmaps = new Map<string, ImageBitmap>();
+	private veilPending = new Set<string>();
+	private syncQueued = false;
 	private switchT0 = 0;
 	private alt = { down: false, sent: false, used: false };
 	private keysSent = new Map<number, number>();
@@ -147,13 +153,15 @@ export class Desktop {
 		this.r = r;
 		this.canvas = canvas;
 		this.hooks = hooks;
-		this.overlay = new Layer(r);
 		this.switchLayer = new Layer(r);
 		this.pins = JSON.parse(localStorage.getItem(PINS_KEY) ?? "null") ?? DEFAULT_PINS;
+		shell.pins = this.pins;
+		onPref((k) => { if (k === "wallpaper") this.paintWall(); this.redraw(); });
+		this.wire();
 		this.scene = new Scene(r, {
 			map: (w) => this.mapped(w),
 			unmap: (w) => this.unmapped(w),
-			changed: (w) => { if (w) this.titles.get(w.key) && (this.titles.get(w.key)!.dirty = true); this.overlay.dirty = true; this.dirty = true; },
+			changed: (w) => { if (w) this.titles.get(w.key) && (this.titles.get(w.key)!.dirty = true); this.sync(); this.dirty = true; },
 			move: (w) => this.beginMove(w, true),
 			resize: (w, edges) => this.beginResize(w, edges),
 			maximize: (w, on) => this.maximized(w, on),
@@ -161,19 +169,19 @@ export class Desktop {
 				this.morph(w, on ? "full" : "unfull");
 				if (on) { this.saveRect(w); this.place(w); } else this.restoreRect(w);
 				this.dirty = true;
-				this.overlay.dirty = true;
+				this.sync();
 			},
-			minimize: (w, on) => { this.minAnim.set(w.key, { t0: performance.now(), on }); if (on && this.focus === w) this.focusTop(w); if (!on) this.raise(w); this.dirty = true; this.overlay.dirty = true; },
+			minimize: (w, on) => { this.minAnim.set(w.key, { t0: performance.now(), on }); if (on && this.focus === w) this.focusTop(w); if (!on) this.raise(w); this.dirty = true; this.sync(); },
 			cursor: (c) => this.setCursor(c),
 		});
 		this.listen();
-		setInterval(() => { this.overlay.dirty = true; this.dirty = true; }, 15_000);
+		setInterval(() => { shell.clock = Date.now(); }, 5_000);
 	}
 
 	// ---- geometry
 
 	private work(): Rect {
-		return { x: 0, y: 0, w: this.W, h: this.H - (this.kiosk ? 0 : TB) };
+		return { x: 0, y: 0, w: this.W, h: this.H - (this.kiosk ? 0 : DOCK) };
 	}
 
 	private frame(w: Win): Rect {
@@ -250,7 +258,7 @@ export class Desktop {
 		app.invalidate = () => {
 			layer.dirty = true;
 			this.dirty = true;
-			if (win && win.title !== app.title()) { win.title = app.title(); const l = this.titles.get(win.key); if (l) l.dirty = true; this.overlay.dirty = true; }
+			if (win && win.title !== app.title()) { win.title = app.title(); const l = this.titles.get(win.key); if (l) l.dirty = true; this.sync(); }
 		};
 		win = this.scene.adopt(++this.shellSeq, id, app.title(), width, height, layer.tex);
 		win.minW = app.size.minW;
@@ -287,14 +295,11 @@ export class Desktop {
 		this.W = innerWidth;
 		this.H = innerHeight;
 		this.r.resize(Math.round(this.W * this.dpr), Math.round(this.H * this.dpr));
-		this.overlay.size(this.W, this.H, this.dpr);
-		if (this.wall) this.r.destroy(this.wall);
-		this.wall = this.r.createTexture();
-		this.r.upload(this.wall, wallpaper(this.W, this.H, this.dpr), true);
+		this.paintWall();
 		this.output();
 		for (const w of this.z) if (w.maximized || this.tiled.get(w.key)) this.place(w);
 		for (const sw of this.shellWins.values()) {
-			if (sw.win.maximized) this.shellResize(sw.win, this.W, this.H - TB - TITLE);
+			if (sw.win.maximized) this.shellResize(sw.win, this.W, this.H - DOCK - TITLE);
 			sw.layer.size(sw.win.geo.width, sw.win.geo.height, this.dpr);
 		}
 		this.dirty = true;
@@ -305,7 +310,7 @@ export class Desktop {
 		if (!e) return;
 		e.setScale(Math.max(1, Math.round(this.dpr)), Math.round(this.dpr * 120));
 		e.setOutput(this.W, this.H);
-		const tb = this.kiosk ? 0 : TB;
+		const tb = this.kiosk ? 0 : DOCK;
 		e.setBounds(this.W, this.H - tb, this.W, this.H - tb - TITLE);
 	}
 
@@ -326,7 +331,7 @@ export class Desktop {
 		this.setFocus(w);
 		const app = appFor(this.apps, w.appId);
 		if (app && this.launching.delete(app.id)) this.updateCursor();
-		this.overlay.dirty = true;
+		this.sync();
 		this.dirty = true;
 		if (this.kiosk) {
 			if (w.fullscreen) this.place(w);
@@ -359,7 +364,7 @@ export class Desktop {
 		if (this.grab?.surf.conn === w.conn && this.grab.surf.root === w.surface) this.grab = null;
 		if (this.entered?.conn === w.conn && this.entered.root === w.surface) this.entered = null;
 		if (this.focus === w) { this.focus = null; this.focusTop(); }
-		this.overlay.dirty = true;
+		this.sync();
 		this.dirty = true;
 		if (this.kiosk && !this.z.length) setTimeout(() => { if (!this.z.length) this.hooks.run("foot", false); }, 400);
 	}
@@ -411,7 +416,7 @@ export class Desktop {
 			if (w.conn >= 0) e?.keyboardEnter(w.conn, w.surface);
 		}
 		for (const l of this.titles.values()) l.dirty = true;
-		this.overlay.dirty = true;
+		this.sync();
 		this.dirty = true;
 	}
 
@@ -547,8 +552,23 @@ export class Desktop {
 		return out;
 	}
 
+	/** The icon a window's frame shows: VeilOS's own for the apps it knows (drawn once per palette), else the app's. */
 	private iconFor(app: App | undefined): ImageBitmap | null {
-		return app ? this.icons.get(app.icon) ?? null : null;
+		if (!app) return null;
+		const own = this.icons.get(app.icon) ?? null;
+		if (!hasVeilIcon(app) && own) return own;
+		const b = this.veilBitmaps.get(app.id);
+		if (b) return b;
+		if (!this.veilPending.has(app.id)) {
+			this.veilPending.add(app.id);
+			void veilIconBitmap(app, C.dark, 64).then((x) => {
+				this.veilPending.delete(app.id);
+				this.veilBitmaps.set(app.id, x);
+				for (const l of this.titles.values()) l.dirty = true;
+				this.redraw();
+			});
+		}
+		return own;
 	}
 
 	private activate(e: Entry): void {
@@ -565,8 +585,10 @@ export class Desktop {
 	}
 
 	start(app: App): void {
-		if (this.menu.open) this.toggleMenu(false);
+		closePopovers();
 		if (this.shellApps.has(app.id)) { this.openShell(app.id); return; }
+		const sheet = this.sheets.get(app);
+		if (sheet) { shell.sheet = sheet; this.sync(); return; }
 		const t0 = performance.now();
 		this.launching.set(app.id, { app, t0 });
 		setTimeout(() => { if (this.launching.get(app.id)?.t0 === t0) { this.launching.delete(app.id); this.updateCursor(); this.redraw(); } }, 30_000);
@@ -596,13 +618,6 @@ export class Desktop {
 		for (const [k, t0] of this.fade) { if (t - t0 > OPEN_MS) this.fade.delete(k); else animating = true; }
 		for (const [k, a] of this.minAnim) { if (t - a.t0 > MIN_MS) this.minAnim.delete(k); else animating = true; }
 		this.ghosts = this.ghosts.filter((g) => { if (t - g.t0 <= CLOSE_MS) return (animating = true); g.title?.destroy(); return false; });
-		const menuMoving = t - this.menuAnim.t0 < (this.menuAnim.open ? MENU_MS : MENU_OUT_MS);
-		const ctxMoving = !!this.ctx && t - this.ctxT0 < POP_MS;
-		// One more redraw once they stop, so the last frame drawn is the settled one.
-		const tipMoving = !!this.hover && t - this.tipT0 >= TIP_DELAY && t - this.tipT0 < TIP_DELAY + TIP_MS;
-		const overlayMoving = menuMoving || ctxMoving || tipMoving;
-		if (overlayMoving || this.overlayMoving) { this.overlay.dirty = true; animating = true; }
-		this.overlayMoving = overlayMoving;
 		if (this.switcher && t - this.switchT0 < POP_MS) animating = true;
 		for (const [k, m] of this.morphs) {
 			const w = this.scene.wins.get(k);
@@ -617,7 +632,7 @@ export class Desktop {
 			if (sw.app.animating(t)) { sw.layer.dirty = true; animating = true; }
 			if (sw.layer.dirty) { sw.layer.update((g) => sw.app.draw(g, sw.win.geo.width, sw.win.geo.height, t)); this.dirty = true; }
 		}
-		if (!this.dirty && !animating && !this.overlay.dirty) return;
+		if (!this.dirty && !animating) return;
 		this.dirty = false;
 		const r = this.r;
 		const d = this.dpr;
@@ -635,18 +650,16 @@ export class Desktop {
 		for (const gh of this.ghosts) this.drawGhost(gh, t);
 		if (this.snap) {
 			const s = this.snap.rect;
-			r.fill((s.x + 8) * d, (s.y + 8) * d, (s.w - 16) * d, (s.h - 16) * d, 14 * d, rgba("#e9e9f1", 0.08), 1.5 * d, rgba("#e9e9f1", 0.35));
+			r.fill((s.x + 8) * d, (s.y + 8) * d, (s.w - 16) * d, (s.h - 16) * d, 16 * d, rgba(C.accent, 0.1), 1.5 * d, rgba(C.accent, 0.45));
 		}
-		const overlay = !full || this.focus !== full || this.menu.open || !!this.switcher;
+		const hidden = !!full && this.focus === full && !this.switcher;
+		if (shell.hidden !== hidden) shell.hidden = hidden;
 		if (full) {
 			const m = this.morphs.get(full.key);
 			const p = m?.full ? fade(m) : 1;
-			// Going fullscreen: the taskbar stays under the black as it fades in.
-			if (p < 1 && !overlay) this.drawShell(t);
 			r.fill(0, 0, this.W * d, this.H * d, 0, [0, 0, 0, p]);
 			this.drawWindow(full, t);
 		}
-		if (overlay) this.drawShell(t);
 		if (this.switcher) this.drawSwitcher();
 	}
 
@@ -668,10 +681,11 @@ export class Desktop {
 		const about = (ox: number, oy: number, s: number, a: number) => ({ tx: ox * (1 - s), ty: oy * (1 - s), sx: s, sy: s, a });
 		const m = this.minAnim.get(w.key);
 		if (m) {
-			const h = this.hits.find((x) => x.id.startsWith("e:") && this.entries().some((e) => `e:${e.key}` === x.id && e.wins.includes(w)));
+			const e = this.entries().find((x) => x.wins.includes(w));
+			const h = e ? act.entryRect?.(e.key) : null;
 			const p = ease((t - m.t0) / MIN_MS);
 			const k = m.on ? p : 1 - p;
-			return about(h ? h.x + h.w / 2 : this.W / 2, h ? h.y : this.H, 1 - 0.8 * k, 1 - k);
+			return about(h ? h.x + h.width / 2 : this.W / 2, h ? h.y : this.H, 1 - 0.85 * k, 1 - k);
 		}
 		const t0 = this.fade.get(w.key);
 		if (t0 !== undefined) {
@@ -681,17 +695,6 @@ export class Desktop {
 		return { tx: 0, ty: 0, sx: 1, sy: 1, a: 1 };
 	}
 
-	/** The taskbar, menus and tooltips; starting apps' taskbar entries breathe until a window shows. */
-	private drawShell(t: number): void {
-		const r = this.r, d = this.dpr;
-		this.overlay.update((g) => this.drawOverlay(g));
-		r.image(this.overlay.tex, 0, 0, this.W * d, this.H * d);
-		const a = 0.05 + 0.07 * (0.5 + 0.5 * Math.sin(t / 170));
-		for (const id of this.launching.keys()) {
-			const h = this.hits.find((x) => x.id === `e:${id}`);
-			if (h) r.fill(h.x * d, h.y * d, h.w * d, h.h * d, 8 * d, rgba("#e9e9f1", a));
-		}
-	}
 
 	private drawWindow(w: Win, t: number): void {
 		const r = this.r;
@@ -749,336 +752,33 @@ export class Desktop {
 		g.fillRect(0, TITLE - 1, width, 1);
 		const app = appFor(this.apps, w.appId);
 		const icon = this.iconFor(app);
-		let x = 12;
-		if (icon) { g.drawImage(icon, x, (TITLE - 18) / 2, 18, 18); x += 26; }
-		g.font = font(13, focused ? 550 : 450);
+		let x = 13;
+		if (icon) { g.drawImage(icon, x, (TITLE - 22) / 2, 22, 22); x += 30; }
+		g.font = font(13, focused ? 600 : 500);
 		g.fillStyle = focused ? C.text : C.muted;
-		g.fillText(fit(g, w.title || app?.name || "", width - x - 3 * 44 - 8), x, TITLE / 2 + 0.5);
+		g.fillText(fit(g, w.title || app?.name || "", width - x - 3 * 36 - 16), x, TITLE / 2 + 0.5);
 		const btns: [string, Glyph][] = [["min", "min"], ["max", w.maximized ? "restore" : "max"], ["close", "close"]];
 		btns.forEach(([id, gl], i) => {
-			const bx = width - (3 - i) * 44;
+			const cx = width - 10 - (3 - i) * 36 + 18;
 			const hovered = this.hover === `t:${w.key}:${id}`;
 			if (hovered) {
-				g.fillStyle = id === "close" ? C.danger : C.hover;
+				g.fillStyle = id === "close" ? C.danger : C.press;
 				g.beginPath();
-				g.roundRect(bx + 4, 5, 36, TITLE - 10, 7);
+				g.arc(cx, TITLE / 2, 13, 0, Math.PI * 2);
 				g.fill();
 			}
 			g.strokeStyle = hovered && id === "close" ? "#fff" : focused ? C.text : C.muted;
-			glyph(g, gl, bx + 12, (TITLE - 20) / 2, 20);
+			glyph(g, gl, cx - 8, TITLE / 2 - 8, 16);
 		});
 	}
 
-	private drawOverlay(g: Ctx): void {
-		if (this.kiosk) {
-			if (this.z.length) return;
-			g.fillStyle = C.muted;
-			g.font = font(14);
-			g.textAlign = "center";
-			g.fillText("Opening the terminal…", this.W / 2, this.H / 2);
-			g.textAlign = "left";
-			return;
-		}
-		this.hits = [];
-		this.drawTaskbar(g);
-		const t = performance.now();
-		const ma = this.menuAnim;
-		if (this.menu.open || t - ma.t0 < MENU_OUT_MS) {
-			const p = this.menu.open ? ease((t - ma.t0) / MENU_MS) : 1 - (t - ma.t0) / MENU_OUT_MS;
-			const before = this.hits.length;
-			g.save();
-			g.globalAlpha = Math.max(0, p);
-			g.translate(0, (1 - p) * (this.menu.open ? 18 : 8));
-			this.drawMenu(g);
-			g.restore();
-			if (!this.menu.open) this.hits.length = before;
-		}
-		if (this.ctx) {
-			const p = ease((t - this.ctxT0) / POP_MS);
-			g.save();
-			g.globalAlpha = p;
-			g.translate(this.ctx.x, this.ctx.y);
-			g.scale(0.96 + 0.04 * p, 0.96 + 0.04 * p);
-			g.translate(-this.ctx.x, -this.ctx.y);
-			this.drawContext(g);
-			g.restore();
-		}
-		const tip = this.hits.find((h) => h.id === this.hover)?.tip;
-		const ta = ease((performance.now() - this.tipT0 - TIP_DELAY) / TIP_MS);
-		this.tipShowing = !!tip && !this.ctx && !this.menu.open && ta > 0;
-		if (this.tipShowing) { g.globalAlpha = ta; this.drawTip(g, tip!); g.globalAlpha = 1; }
-	}
 
-	private button(g: Ctx, h: Hit, radius = 8): boolean {
-		this.hits.push(h);
-		const on = this.hover === h.id;
-		if (on) {
-			g.fillStyle = C.hover;
-			g.beginPath();
-			g.roundRect(h.x, h.y, h.w, h.h, radius);
-			g.fill();
-		}
-		return on;
-	}
 
-	private drawTaskbar(g: Ctx): void {
-		const y = this.H - TB;
-		g.fillStyle = "rgba(12, 13, 18, 0.94)";
-		g.fillRect(0, y, this.W, TB);
-		g.fillStyle = C.line2;
-		g.fillRect(0, y, this.W, 1);
-		const cy = y + TB / 2;
-		const S = 42;
-		let x = 6;
-		const startOn = this.button(g, { id: "start", x, y: cy - S / 2, w: S, h: S, act: () => this.toggleMenu(), tip: "Start (Alt)" });
-		g.fillStyle = this.menu.open || startOn ? "#fff" : C.text;
-		glyph(g, "ghost", x + 9, cy - 12, 24);
-		x += S + 4;
-		g.fillStyle = C.line2;
-		g.fillRect(x + 2, cy - 12, 1, 24);
-		x += 8;
-		const right = this.W - 140;
-		const list = this.entries();
-		const each = Math.min(S + 4, Math.max(28, (right - x) / Math.max(1, list.length)));
-		for (const e of list) {
-			const active = !!this.focus && e.wins.includes(this.focus) && !this.focus.minimized;
-			const title = e.wins.length === 1 ? e.wins[0]!.title || e.title : e.title;
-			const hit: Hit = {
-				id: `e:${e.key}`, x, y: cy - S / 2, w: each - 4, h: S, tip: title,
-				act: (ev) => { if (ev.button === 2) this.entryMenu(e, ev); else this.activate(e); },
-			};
-			if (active) { g.fillStyle = C.press; g.beginPath(); g.roundRect(hit.x, hit.y, hit.w, hit.h, 8); g.fill(); }
-			this.button(g, hit);
-			const icon = this.iconFor(e.app);
-			const is = 26;
-			const ix = hit.x + (hit.w - is) / 2, iy = cy - is / 2 - 1;
-			if (icon) g.drawImage(icon, ix, iy, is, is);
-			else { g.strokeStyle = C.text; glyph(g, e.app?.terminal || /term|foot/i.test(e.key) ? "terminal" : "apps", ix + 1, iy + 1, 24); }
-			if (e.wins.length) {
-				g.fillStyle = active ? C.text : C.muted;
-				const lw = active ? 16 : 5;
-				g.beginPath();
-				g.roundRect(hit.x + (hit.w - lw) / 2, y + TB - 5, lw, 3, 1.5);
-				g.fill();
-			}
-			x += each;
-		}
-		// tray
-		let tx = this.W - 10;
-		const showDesktop: Hit = { id: "desk", x: this.W - 8, y, w: 8, h: TB, act: () => this.showDesktop(), tip: "Show desktop" };
-		this.hits.push(showDesktop);
-		if (this.hover === "desk") { g.fillStyle = C.hover; g.fillRect(showDesktop.x, y + 1, 8, TB - 1); }
-		g.fillStyle = C.line2;
-		g.fillRect(this.W - 9, cy - 12, 1, 24);
-		const d = new Date();
-		const time = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-		const date = d.toLocaleDateString([], { month: "short", day: "numeric" });
-		g.font = font(12.5, 500);
-		const cw = Math.max(g.measureText(time).width, 52) + 20;
-		tx -= cw + 4;
-		this.button(g, { id: "clock", x: tx, y: cy - S / 2, w: cw, h: S, tip: d.toLocaleDateString([], { weekday: "long", year: "numeric", month: "long", day: "numeric" }) });
-		g.textAlign = "center";
-		g.fillStyle = C.text;
-		g.fillText(time, tx + cw / 2, cy - 7);
-		g.font = font(11.5);
-		g.fillStyle = C.muted;
-		g.fillText(date, tx + cw / 2, cy + 9);
-		g.textAlign = "left";
-		tx -= 40;
-		this.button(g, { id: "net", x: tx, y: cy - 18, w: 36, h: 36, tip: this.online ? "Connected to the internet" : "Offline" });
-		g.strokeStyle = this.online ? C.text : C.faint;
-		glyph(g, this.online ? "network" : "offline", tx + 8, cy - 10, 20);
-	}
 
-	private menuRect(): Rect {
-		const h = Math.min(620, this.H - TB - 16);
-		return { x: 8, y: this.H - TB - 8 - h, w: Math.min(MENU_W, this.W - 16), h };
-	}
 
-	private menuApps(): App[] {
-		const m = this.menu;
-		if (m.query) return search(this.apps, m.query);
-		if (m.cat === "Favorites") {
-			const fav = this.pins.map((id) => this.apps.find((a) => a.id === id)).filter((a): a is App => !!a);
-			return fav.length ? fav : this.apps.slice(0, 8);
-		}
-		if (m.cat === "All apps") return this.apps;
-		return this.apps.filter((a) => categoryOf(a) === m.cat);
-	}
 
-	private drawMenu(g: Ctx): void {
-		const R = this.menuRect();
-		const m = this.menu;
-		this.hits.push({ id: "menu", ...R });
-		g.save();
-		g.shadowColor = "rgba(0, 0, 0, 0.55)";
-		g.shadowBlur = 40;
-		g.shadowOffsetY = 12;
-		g.fillStyle = "rgba(21, 22, 30, 0.985)";
-		g.beginPath();
-		g.roundRect(R.x, R.y, R.w, R.h, 14);
-		g.fill();
-		g.restore();
-		g.strokeStyle = C.line2;
-		g.lineWidth = 1;
-		g.beginPath();
-		g.roundRect(R.x + 0.5, R.y + 0.5, R.w - 1, R.h - 1, 14);
-		g.stroke();
-		// search
-		const sx = R.x + 16, sy = R.y + 16, sw = R.w - 32;
-		g.fillStyle = C.bg;
-		g.beginPath();
-		g.roundRect(sx, sy, sw, 42, 10);
-		g.fill();
-		g.strokeStyle = C.line2;
-		g.stroke();
-		g.strokeStyle = C.muted;
-		glyph(g, "search", sx + 12, sy + 11, 20);
-		g.font = font(14.5);
-		g.fillStyle = m.query ? C.text : C.faint;
-		const shown = m.query || "Search apps";
-		g.fillText(fit(g, shown, sw - 60), sx + 42, sy + 21.5);
-		{
-			const cx = sx + 42 + (m.query ? g.measureText(m.query).width + 1 : 0);
-			g.fillStyle = C.text;
-			g.fillRect(cx, sy + 12, 1.5, 19);
-		}
-		// categories
-		const top = sy + 42 + 14;
-		const foot = 58;
-		const bodyH = R.y + R.h - foot - top;
-		const catW = 176;
-		const cats = ["Favorites", "All apps", ...CATEGORIES.map(([n]) => n).filter((n) => this.apps.some((a) => categoryOf(a) === n))];
-		let cy = top;
-		for (const c of cats) {
-			const sel = !m.query && m.cat === c;
-			const hit: Hit = { id: `cat:${c}`, x: R.x + 10, y: cy, w: catW - 10, h: 34, act: () => { m.cat = c; m.query = ""; m.sel = 0; m.scroll = 0; this.redraw(); } };
-			if (sel) { g.fillStyle = C.press; g.beginPath(); g.roundRect(hit.x, hit.y, hit.w, hit.h, 8); g.fill(); }
-			this.button(g, hit);
-			g.font = font(13.5, sel ? 550 : 450);
-			g.fillStyle = sel ? C.text : C.muted;
-			g.fillText(c, hit.x + 12, cy + 17.5);
-			cy += 36;
-		}
-		g.fillStyle = C.line;
-		g.fillRect(R.x + catW + 6, top, 1, bodyH);
-		// apps
-		const lx = R.x + catW + 14, lw = R.x + R.w - 10 - lx;
-		const apps = this.menuApps();
-		const rowH = 50;
-		const maxScroll = Math.max(0, apps.length * rowH - bodyH);
-		m.scroll = Math.max(0, Math.min(m.scroll, maxScroll));
-		m.sel = Math.max(0, Math.min(m.sel, apps.length - 1));
-		this.hits.push({ id: "list", x: lx, y: top, w: lw, h: bodyH });
-		g.save();
-		g.beginPath();
-		g.rect(lx, top, lw, bodyH);
-		g.clip();
-		if (!apps.length) {
-			g.font = font(13.5);
-			g.fillStyle = C.muted;
-			g.fillText(m.query ? `Nothing installed matches "${m.query}"` : "No apps here yet", lx + 12, top + 24);
-			if (m.query) {
-				g.fillStyle = C.faint;
-				g.font = font(12.5);
-				g.fillText("Press Enter to search for it to install", lx + 12, top + 46);
-			}
-		}
-		apps.forEach((a, i) => {
-			const ry = top + i * rowH - m.scroll;
-			if (ry + rowH < top || ry > top + bodyH) return;
-			const hit: Hit = { id: `app:${a.id}`, x: lx, y: ry, w: lw, h: rowH - 2, act: (ev) => { if (ev.button === 2) this.appMenu(a, ev); else this.start(a); } };
-			if (m.sel === i && (m.query || m.keys)) { g.fillStyle = C.press; g.beginPath(); g.roundRect(hit.x, hit.y, hit.w, hit.h, 9); g.fill(); }
-			this.button(g, { ...hit, y: Math.max(ry, top), h: Math.min(ry + rowH - 2, top + bodyH) - Math.max(ry, top) }, 9);
-			const icon = this.iconFor(a);
-			if (icon) g.drawImage(icon, lx + 10, ry + 9, 30, 30);
-			else { g.strokeStyle = C.muted; glyph(g, a.terminal ? "terminal" : "apps", lx + 13, ry + 12, 24); }
-			g.font = font(13.5, 550);
-			g.fillStyle = C.text;
-			g.fillText(fit(g, a.name, lw - 70), lx + 52, ry + (a.generic || a.comment ? 17 : 24));
-			if (a.generic || a.comment) {
-				g.font = font(12);
-				g.fillStyle = C.muted;
-				g.fillText(fit(g, a.generic || a.comment, lw - 70), lx + 52, ry + 33);
-			}
-		});
-		g.restore();
-		if (maxScroll > 0) {
-			const th = Math.max(30, bodyH * bodyH / (apps.length * rowH));
-			g.fillStyle = C.line2;
-			g.beginPath();
-			g.roundRect(R.x + R.w - 6, top + (bodyH - th) * (m.scroll / maxScroll), 3, th, 1.5);
-			g.fill();
-		}
-		// footer
-		const fy = R.y + R.h - foot;
-		g.fillStyle = C.line;
-		g.fillRect(R.x, fy, R.w, 1);
-		g.fillStyle = C.raised;
-		g.beginPath();
-		g.arc(R.x + 36, fy + foot / 2, 15, 0, Math.PI * 2);
-		g.fill();
-		g.fillStyle = C.text;
-		glyph(g, "ghost", R.x + 27, fy + foot / 2 - 9, 18);
-		g.font = font(13.5, 550);
-		g.fillText(fit(g, this.userName, R.w - 170), R.x + 60, fy + foot / 2);
-		const pb: Hit = { id: "power", x: R.x + R.w - 52, y: fy + 9, w: 40, h: 40, tip: "Power", act: (ev) => this.powerMenu(ev) };
-		this.button(g, pb);
-		g.strokeStyle = C.text;
-		glyph(g, "power", pb.x + 10, pb.y + 10, 20);
-		const term = this.apps.find((a) => a.id === "foot");
-		if (term) {
-			const tb: Hit = { id: "m-term", x: pb.x - 44, y: pb.y, w: 40, h: 40, tip: "Terminal", act: () => this.start(term) };
-			this.button(g, tb);
-			glyph(g, "terminal", tb.x + 10, tb.y + 10, 20);
-		}
-	}
 
-	private drawTip(g: Ctx, text: string): void {
-		const h = this.hits.find((x) => x.id === this.hover)!;
-		g.font = font(12.5);
-		const w = g.measureText(text).width + 20;
-		const x = Math.max(6, Math.min(h.x + h.w / 2 - w / 2, this.W - w - 6));
-		const y = h.y - 36;
-		g.fillStyle = "rgba(28, 29, 39, 0.98)";
-		g.beginPath();
-		g.roundRect(x, y, w, 28, 7);
-		g.fill();
-		g.strokeStyle = C.line2;
-		g.stroke();
-		g.fillStyle = C.text;
-		g.fillText(text, x + 10, y + 14.5);
-	}
 
-	private drawContext(g: Ctx): void {
-		const c = this.ctx!;
-		g.font = font(13.5);
-		const w = Math.max(180, ...c.items.map((i) => (i ? g.measureText(i.label).width + 40 : 0)));
-		const h = c.items.reduce((s, i) => s + (i ? 34 : 9), 0) + 10;
-		const x = Math.max(6, Math.min(c.x, this.W - w - 6));
-		const y = Math.max(6, Math.min(c.y, this.H - h - 6));
-		this.hits.push({ id: "ctx", x, y, w, h });
-		g.save();
-		g.shadowColor = "rgba(0, 0, 0, 0.5)";
-		g.shadowBlur = 24;
-		g.shadowOffsetY = 6;
-		g.fillStyle = "rgba(28, 29, 39, 0.99)";
-		g.beginPath();
-		g.roundRect(x, y, w, h, 10);
-		g.fill();
-		g.restore();
-		g.strokeStyle = C.line2;
-		g.stroke();
-		let iy = y + 5;
-		c.items.forEach((it, i) => {
-			if (!it) { g.fillStyle = C.line2; g.fillRect(x + 10, iy + 4, w - 20, 1); iy += 9; return; }
-			const hit: Hit = { id: `ctx:${i}`, x: x + 5, y: iy, w: w - 10, h: 32, act: () => { this.ctx = null; it.act(); this.redraw(); } };
-			this.button(g, hit, 7);
-			g.fillStyle = it.danger ? "#ff8b8f" : C.text;
-			g.fillText(it.label, x + 18, iy + 16.5);
-			iy += 34;
-		});
-	}
 
 	private drawSwitcher(): void {
 		const sw = this.switcher!;
@@ -1091,10 +791,10 @@ export class Desktop {
 		const x0 = (this.W - W) / 2, y0 = (this.H - H) / 2;
 		const a = ease((performance.now() - this.switchT0) / POP_MS);
 		r.drawShadow(x0 * d, y0 * d, W * d, H * d, 16 * d, 40 * d, 0.6 * a, 10 * d);
-		r.fill(x0 * d, y0 * d, W * d, H * d, 16 * d, rgba(C.surface, 0.97 * a), 1 * d, rgba("#e1e4ff", 0.14 * a));
+		r.fill(x0 * d, y0 * d, W * d, H * d, 16 * d, rgba(C.surface, 0.97 * a), 1 * d, rgba(C.dark ? "#ffffff" : "#000000", 0.1 * a));
 		sw.list.forEach((w, i) => {
 			const cx = x0 + 12 + i * cell;
-			if (i === sw.i) r.fill((cx + 4) * d, (y0 + 10) * d, (cell - 8) * d, (H - 20) * d, 12 * d, rgba("#e9e9f1", 0.1 * a), 1 * d, rgba("#e9e9f1", 0.25 * a));
+			if (i === sw.i) r.fill((cx + 4) * d, (y0 + 10) * d, (cell - 8) * d, (H - 20) * d, 12 * d, rgba(C.accent, 0.12 * a), 1.5 * d, rgba(C.accent, 0.5 * a));
 			const root = this.scene.surfs.get(`${w.conn}:${w.surface}`);
 			if (root?.tex && root.lw) {
 				const gx = w.geo.x, gy = w.geo.y, gw = w.geo.width || root.lw, gh = w.geo.height || root.lh;
@@ -1119,19 +819,18 @@ export class Desktop {
 
 	/** Draws the next frame even if nothing changed. */
 	redraw(): void {
-		this.overlay.dirty = true;
+		this.sync();
 		this.dirty = true;
 	}
 
 	// ---- shell actions
 
-	toggleMenu(open = !this.menu.open): void {
-		if (this.kiosk || open === this.menu.open) return;
-		// Closing keeps what it showed, so it fades out as it was; opening starts fresh.
-		this.menu = open ? { open, query: "", sel: 0, scroll: 0, cat: "Favorites", keys: false } : { ...this.menu, open };
-		this.menuAnim = { t0: performance.now(), open };
-		this.ctx = null;
-		this.redraw();
+	/** Opens or closes the launcher. */
+	toggleMenu(open = !shell.launcher): void {
+		if (this.kiosk) return;
+		closePopovers();
+		shell.launcher = open;
+		if (!open) this.canvas.focus();
 	}
 
 	private showDesktop(): void {
@@ -1140,54 +839,132 @@ export class Desktop {
 		else for (const w of this.z) this.wmMinimize(w, false);
 	}
 
-	private entryMenu(e: Entry, ev: PointerEvent): void {
+	private setPin(id: string, on: boolean): void {
+		this.pins = on ? (this.pins.includes(id) ? this.pins : [...this.pins, id]) : this.pins.filter((p) => p !== id);
+		shell.pins = this.pins;
+		this.savePins();
+		this.sync();
+	}
+
+	/** A dock entry's or a title bar's menu. */
+	private entryMenu(e: Entry, x: number, y: number, above: boolean): void {
 		const pinned = !!e.app && this.pins.includes(e.app.id);
 		const items: MenuItem[] = [];
-		if (e.app) items.push({ label: e.wins.length ? "New window" : `Open ${e.app.name}`, act: () => this.start(e.app!) });
-		if (e.app) items.push({ label: pinned ? "Unpin from taskbar" : "Pin to taskbar", act: () => { this.pins = pinned ? this.pins.filter((p) => p !== e.app!.id) : [...this.pins, e.app!.id]; this.savePins(); } });
-		if (e.wins.length) {
-			items.push(null);
-			if (e.wins.length === 1) {
-				const w = e.wins[0]!;
-				items.push({ label: w.maximized ? "Restore" : "Maximize", act: () => this.toggleMax(w) });
-				items.push({ label: w.minimized ? "Show" : "Minimize", act: () => (w.minimized ? this.setFocus(w) : this.minimize(w)) });
-			}
-			items.push({ label: e.wins.length > 1 ? "Close all windows" : "Close window", act: () => e.wins.forEach((w) => this.close(w)), danger: true });
+		if (e.wins.length > 1) {
+			items.push({ heading: "Windows" });
+			for (const w of e.wins) items.push({ label: w.title || e.title, icon: svg(L.AppWindow), checked: this.focus === w, action: () => this.setFocus(w) });
+			items.push({ sep: true });
 		}
-		this.ctxT0 = performance.now();
-		this.ctx = { x: ev.clientX, y: this.H - TB - 8 - (items.reduce((s, i) => s + (i ? 34 : 9), 0) + 10), items };
-		this.redraw();
-	}
-
-	private appMenu(a: App, ev: PointerEvent): void {
-		const pinned = this.pins.includes(a.id);
-		this.ctxT0 = performance.now();
-		this.ctx = { x: ev.clientX, y: ev.clientY, items: [
-			{ label: `Open ${a.name}`, act: () => this.start(a) },
-			{ label: pinned ? "Unpin from taskbar" : "Pin to taskbar", act: () => { this.pins = pinned ? this.pins.filter((p) => p !== a.id) : [...this.pins, a.id]; this.savePins(); } },
-		] };
-		this.redraw();
-	}
-
-	private powerMenu(ev: PointerEvent): void {
-		this.ctxT0 = performance.now();
-		this.ctx = { x: ev.clientX - 160, y: ev.clientY - 90, items: [
-			{ label: "Restart", act: () => this.hooks.power("restart") },
-			{ label: "Shut down", act: () => this.hooks.power("shutdown"), danger: true },
-		] };
-		this.redraw();
+		if (e.app) items.push({ label: e.wins.length ? "New window" : `Open ${e.app.name}`, icon: svg(L.Plus), action: () => this.start(e.app!) });
+		if (e.app) items.push({ label: pinned ? "Unpin from dock" : "Keep in dock", icon: svg(pinned ? L.PinOff : L.Pin), action: () => this.setPin(e.app!.id, !pinned) });
+		if (e.wins.length === 1) {
+			const w = e.wins[0]!;
+			items.push({ sep: true });
+			items.push({ label: w.maximized ? "Restore" : "Maximize", icon: svg(w.maximized ? L.Minimize2 : L.Maximize2), action: () => this.toggleMax(w) });
+			items.push({ label: w.minimized ? "Show" : "Minimize", icon: svg(L.Minus), action: () => (w.minimized ? this.setFocus(w) : this.minimize(w)) });
+		}
+		if (e.wins.length) items.push({ sep: true }, { label: e.wins.length > 1 ? "Close all windows" : "Close", icon: svg(L.X), danger: true, action: () => e.wins.forEach((w) => this.close(w)) });
+		openMenu({ x, y, items, above });
 	}
 
 	private desktopMenu(ev: PointerEvent): void {
 		const term = this.apps.find((a) => a.id === "foot");
 		const files = this.apps.find((a) => a.id === "thunar");
-		this.ctxT0 = performance.now();
-		this.ctx = { x: ev.clientX, y: ev.clientY, items: [
-			...(term ? [{ label: "Open Terminal", act: () => this.start(term) }] : []),
-			...(files ? [{ label: "Open Files", act: () => this.start(files) }] : []),
-			null,
-			{ label: "Show desktop", act: () => this.showDesktop() },
-		] };
+		const settings = [...this.sheets.values()].includes("settings");
+		openMenu({ x: ev.clientX, y: ev.clientY, items: [
+			...(files ? [{ label: "Open Files", icon: svg(L.Folder), action: () => this.start(files) }] : []),
+			...(term ? [{ label: "Open Terminal", icon: svg(L.SquareTerminal), hint: "Alt T", action: () => this.start(term) }] : []),
+			{ sep: true },
+			...(settings ? [{ label: "Change wallpaper", icon: svg(L.Image), action: () => this.openSettings("appearance") }, { label: "Settings", icon: svg(L.Settings), action: () => this.openSettings() }] : []),
+			{ label: "Show desktop", icon: svg(L.Monitor), hint: "Alt D", action: () => this.showDesktop() },
+		] });
+	}
+
+	/** Adds one of the shell's sheets as an app (in the launcher and the dock). */
+	addSheet(app: App, sheet: Exclude<Sheet, null>): void {
+		this.sheets.set(app, sheet);
+		this.sync();
+	}
+
+	/** Opens Settings, at `page`. */
+	openSettings(page = "home"): void {
+		closePopovers();
+		shell.settingsPage = page;
+		shell.sheet = "settings";
+		this.sync();
+	}
+
+	// ---- the shell's view of the desktop
+
+	/** The shell's actions: what the dock, launcher and menus ask for. */
+	private wire(): void {
+		Object.assign(act, {
+			start: (app: App) => this.start(app),
+			activate: (key: string) => { const e = this.entries().find((x) => x.key === key); if (e) this.activate(e); },
+			focusWin: (key: string) => { const w = this.scene.wins.get(key); if (w) this.setFocus(w); },
+			closeWin: (key: string) => { const w = this.scene.wins.get(key); if (w) this.close(w); },
+			pin: (id: string, on: boolean) => this.setPin(id, on),
+			movePin: (id: string, to: number) => {
+				const rest = this.pins.filter((p) => p !== id);
+				rest.splice(Math.max(0, Math.min(to, rest.length)), 0, id);
+				this.pins = rest;
+				shell.pins = rest;
+				this.savePins();
+				this.sync();
+			},
+			showDesktop: () => this.showDesktop(),
+			resetPins: () => { this.pins = [...DEFAULT_PINS]; shell.pins = this.pins; this.savePins(); this.sync(); },
+			power: (what: "restart" | "shutdown") => this.hooks.power(what),
+			host: (cmd: HostCmd) => this.hooks.host?.(cmd),
+			refocus: () => this.canvas.focus(),
+			search: (q: string) => search(this.apps, q),
+			openStore: (q?: string) => { const app = this.shellApps.get("veil-store"); if (app) this.start(app.app); void q; },
+			entryMenu: (key: string, x: number, y: number) => { const e = this.entries().find((v) => v.key === key); if (e) this.entryMenu(e, x, y, true); },
+		});
+		shell.host = !!this.hooks.host;
+	}
+
+	/** Brings the shell up to date (on the next microtask, once however many things changed). */
+	sync(): void {
+		if (this.syncQueued) return;
+		this.syncQueued = true;
+		queueMicrotask(() => {
+			this.syncQueued = false;
+			const dock: DockItem[] = this.entries().map((e) => ({
+				key: e.key,
+				name: e.wins.length === 1 ? e.wins[0]!.title || e.title : e.title,
+				icon: this.iconUrl(e.app, e.key),
+				app: e.app,
+				wins: e.wins.map((w) => ({ key: w.key, title: w.title || e.title, minimized: w.minimized })),
+				pinned: !!e.app && this.pins.includes(e.app.id),
+				launching: !!e.app && this.launching.has(e.app.id),
+				active: (!!this.focus && e.wins.includes(this.focus) && !this.focus.minimized) || (!!e.app && !!shell.sheet && this.sheets.get(e.app) === shell.sheet),
+			}));
+			shell.dock = dock;
+			shell.apps = this.apps.map((app) => ({ app, icon: this.iconUrl(app, app.id) }));
+			shell.kiosk = this.kiosk;
+			shell.user = this.userName;
+			shell.online = this.online;
+			shell.hostFull = this.hostFull;
+		});
+	}
+
+	/** The URL the shell shows `app`'s icon from: VeilOS's own for the apps it knows, else the app's, else the kind's. */
+	private iconUrl(app: App | undefined, key: string): string {
+		const own = app ? this.icons.get(app.icon) : null;
+		if (!app || hasVeilIcon(app) || !own) return veilIconUrl(app ?? { id: key, name: "", generic: "", comment: "", exec: "", icon: "", terminal: /term|foot/i.test(key), categories: [], wmClass: "", keywords: "" }, C.dark);
+		const u = this.iconUrls.get(app.icon);
+		if (u) return u;
+		void bitmapUrl(own).then((x) => { this.iconUrls.set(app.icon, x); this.sync(); });
+		return veilIconUrl(app, C.dark);
+	}
+
+	/** Theme changed: VeilOS's icons are drawn again in the new palette. */
+	themed(): void {
+		this.veilBitmaps.clear();
+		for (const l of this.titles.values()) l.dirty = true;
+		this.paintWall();
+		this.sync();
 		this.redraw();
 	}
 
@@ -1211,7 +988,7 @@ export class Desktop {
 			const f = this.frame(w);
 			if (w.decorated && !w.fullscreen) {
 				if (inside({ x: f.x, y: f.y, w: f.w, h: TITLE }, x, y)) {
-					const bi = Math.floor((x - (f.x + f.w - 3 * 44)) / 44);
+					const bi = Math.floor((x - (f.x + f.w - 10 - 3 * 36)) / 36);
 					if (bi >= 0 && bi < 3) return { w, part: ["min", "max", "close"][bi]! };
 					return { w, part: "title" };
 				}
@@ -1251,11 +1028,6 @@ export class Desktop {
 		const prev = this.hover;
 		this.hover = id;
 		if (prev.startsWith("t:") || id.startsWith("t:")) for (const l of this.titles.values()) l.dirty = true;
-		const now = performance.now();
-		if (this.tipShowing) this.tipUntil = now + 400;
-		clearTimeout(this.tipTimer);
-		this.tipT0 = now - (now < this.tipUntil ? TIP_DELAY + TIP_MS : 0);
-		if (this.hits.find((h) => h.id === id)?.tip && now >= this.tipUntil) this.tipTimer = window.setTimeout(() => this.redraw(), TIP_DELAY);
 		this.redraw();
 	}
 
@@ -1307,24 +1079,7 @@ export class Desktop {
 		document.addEventListener("visibilitychange", () => this.engine?.setSuspended(document.hidden));
 	}
 
-	private overlayAt(x: number, y: number): Hit | undefined {
-		let exact: Hit | undefined;
-		for (let i = this.hits.length - 1; i >= 0 && !exact; i--) if (inside(this.hits[i]!, x, y)) exact = this.hits[i];
-		if (exact?.act) return exact;
-		// The few px between two buttons (taskbar, menu categories) count as the nearer one, so hovering across them never drops.
-		let best = exact, bd = 5;
-		for (const h of this.hits) {
-			if (!h.act) continue;
-			const d = Math.max(h.x - x, x - (h.x + h.w), 0) + Math.max(h.y - y, y - (h.y + h.h), 0);
-			if (d < bd) { bd = d; best = h; }
-		}
-		return best;
-	}
 
-	private overlayShown(): boolean {
-		const full = [...this.z].reverse().find((w) => w.fullscreen && !w.minimized);
-		return !full || this.focus !== full || this.menu.open;
-	}
 
 	private onMove(ev: PointerEvent): void {
 		const x = ev.clientX, y = ev.clientY;
@@ -1338,10 +1093,6 @@ export class Desktop {
 			if (w && e) e.pointerMotion(s.conn, ev.timeStamp | 0, x - (w.x - w.geo.x + s.x), y - (w.y - w.geo.y + s.y), { dx: ev.movementX || 0, dy: ev.movementY || 0, time: ev.timeStamp * 1e3 });
 			return;
 		}
-		const h = this.overlayShown() ? this.overlayAt(x, y) : undefined;
-		if (this.menu.keys && (ev.movementX || ev.movementY)) { this.menu.keys = false; this.redraw(); }
-		if (h && h.id !== "menu" && h.id !== "ctx") { this.enter(null, 0, 0); this.setHover(h.act || h.tip ? h.id : ""); this.setCursor("default"); return; }
-		if (h) { this.enter(null, 0, 0); this.setHover(""); return; }
 		const t = this.windowAt(x, y);
 		if (t?.part === "surface") {
 			this.setHover("");
@@ -1369,21 +1120,15 @@ export class Desktop {
 			this.grab.buttons |= 1 << ev.button;
 			return;
 		}
-		const h = this.overlayShown() ? this.overlayAt(x, y) : undefined;
-		if (this.ctx && h?.id !== "ctx" && !h?.id.startsWith("ctx:")) { this.ctx = null; this.redraw(); if (!h) return; }
-		if (h) {
-			if (this.menu.open && h.id !== "menu" && h.id !== "start" && !h.id.startsWith("cat:") && !h.id.startsWith("app:") && h.id !== "list" && h.id !== "power" && h.id !== "m-term" && !h.id.startsWith("ctx")) this.toggleMenu(false);
-			h.act?.(ev);
-			this.redraw();
-			return;
-		}
-		if (this.menu.open) this.toggleMenu(false);
+		const popped = !!(shell.launcher || shell.quick || shell.calendar || shell.menu);
+		closePopovers();
 		const t = this.windowAt(x, y);
 		if (!t) {
 			this.dismissPopups();
-			if (ev.button === 2) this.desktopMenu(ev);
+			if (ev.button === 2 && !this.kiosk) this.desktopMenu(ev);
 			return;
 		}
+		void popped;
 		const w = t.w;
 		if (t.part !== "surface" || this.scene.surfs.get(`${t.surf!.conn}:${t.surf!.surface}`)?.role !== ROLE_POPUP) this.dismissPopups(t.surf);
 		this.setFocus(w);
@@ -1413,7 +1158,7 @@ export class Desktop {
 				if (ev.button === 0 && tm - this.lastClick.t < 400 && this.lastClick.key === w.key) { this.toggleMax(w); this.lastClick.t = 0; return; }
 				this.lastClick = { t: tm, key: w.key };
 				if (ev.button === 0) this.beginMove(w, false);
-				else if (ev.button === 2) this.entryMenu({ key: w.key, wins: [w], title: w.title, app: appFor(this.apps, w.appId) }, ev);
+				else if (ev.button === 2) this.entryMenu({ key: w.key, wins: [w], title: w.title, app: appFor(this.apps, w.appId) }, ev.clientX, ev.clientY, false);
 				return;
 			}
 			case "min": this.minimize(w); return;
@@ -1437,17 +1182,20 @@ export class Desktop {
 		}
 	}
 
+	private paintWall(): void {
+		if (!this.W || !this.H) return;
+		if (this.wall) this.r.destroy(this.wall);
+		this.wall = this.r.createTexture();
+		this.r.upload(this.wall, wallpaper(this.W, this.H, this.dpr, prefs.wallpaper), true);
+		this.dirty = true;
+	}
+
 	private onWheel(ev: WheelEvent): void {
 		ev.preventDefault();
 		const x = ev.clientX, y = ev.clientY;
-		const h = this.overlayShown() ? this.overlayAt(x, y) : undefined;
-		if (h) {
-			if (h.id === "list" || h.id.startsWith("app:")) { this.menu.scroll += ev.deltaY * (ev.deltaMode === 1 ? 40 : 1); this.redraw(); }
-			return;
-		}
 		const s = this.grab?.surf ?? this.entered;
 		const e = this.engine;
-		const unit = ev.deltaMode === 1 ? 40 : ev.deltaMode === 2 ? 400 : 1;
+		const unit = (ev.deltaMode === 1 ? 40 : ev.deltaMode === 2 ? 400 : 1) * prefs.scroll * (prefs.natural ? -1 : 1);
 		if (s && s.conn < 0) {
 			const sw = this.shellWins.get(`${s.conn}:${s.root}`);
 			sw?.app.wheel(ev.deltaY * unit, x - sw.win.x, y - sw.win.y);
@@ -1518,28 +1266,7 @@ export class Desktop {
 		return false;
 	}
 
-	private menuKey(ev: KeyboardEvent): void {
-		const m = this.menu;
-		const apps = this.menuApps();
-		if (ev.key === "Escape") this.toggleMenu(false);
-		else if (ev.key === "Enter") {
-			const a = apps[m.sel];
-			if (a) this.start(a);
-			else if (m.query) { const q = m.query.replace(/'/g, `'\\''`); this.toggleMenu(false); this.hooks.run(`fish -C 'search ${q}'`, true); }
-		} else if (ev.key === "ArrowDown") { m.sel = Math.min(apps.length - 1, m.sel + 1); m.keys = true; this.scrollTo(); }
-		else if (ev.key === "ArrowUp") { m.sel = Math.max(0, m.sel - 1); m.keys = true; this.scrollTo(); }
-		else if (ev.key === "Backspace") { m.query = ev.ctrlKey ? "" : m.query.slice(0, -1); m.sel = 0; m.scroll = 0; }
-		else if (ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey) { m.query += ev.key; m.sel = 0; m.scroll = 0; this.hover = ""; }
-		this.redraw();
-	}
 
-	private scrollTo(): void {
-		const R = this.menuRect();
-		const bodyH = R.h - 16 - 42 - 14 - 58;
-		const y = this.menu.sel * 50;
-		if (y < this.menu.scroll) this.menu.scroll = y;
-		if (y + 50 > this.menu.scroll + bodyH) this.menu.scroll = y + 50 - bodyH;
-	}
 
 	private onKey(ev: KeyboardEvent, down: boolean): void {
 		ev.preventDefault();
@@ -1554,20 +1281,24 @@ export class Desktop {
 			if (this.alt.sent) this.sendKey(ev, EVDEV.AltLeft!, false);
 			this.alt = { down: false, sent: false, used: false };
 			if (this.switcher) { this.finishSwitch(); return; }
-			if (tapped) this.toggleMenu();
+			if (tapped && prefs.altMenu) this.toggleMenu();
+			return;
+		}
+		if (down && this.alt.down && ev.code === "Backquote" && this.hooks.host) {
+			this.alt.used = true;
+			if (!ev.repeat) this.hooks.host("shards");
 			return;
 		}
 		if (down && this.alt.down) {
 			this.alt.used = true;
 			if (this.shortcut(ev)) return;
-			if (!this.alt.sent && this.focus && !this.menu.open) {
+			if (!this.alt.sent && this.focus && !shell.launcher) {
 				this.sendKey(ev, EVDEV.AltLeft!, true);
 				this.alt.sent = true;
 			}
 		}
 		if (down && (ev.ctrlKey && ev.altKey && ev.code === "KeyT")) { const a = this.apps.find((x) => x.id === "foot"); if (a) this.start(a); return; }
-		if (this.menu.open && down) { this.menuKey(ev); return; }
-		if (this.ctx && down && ev.key === "Escape") { this.ctx = null; this.redraw(); return; }
+		if (down && ev.key === "Escape" && (shell.menu || shell.quick || shell.calendar)) { closePopovers(); return; }
 		if (this.focus && this.focus.conn < 0) { if (down) this.shellWins.get(this.focus.key)?.app.key(ev); return; }
 		if (code === undefined) return;
 		this.sendKey(ev, code, down);

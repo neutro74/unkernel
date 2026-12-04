@@ -6,18 +6,21 @@
 import type { Renderer, Tex } from "./gl.ts";
 
 export const C = {
-	bg: "#0c0d12",
-	surface: "#15161e",
-	surface2: "#1c1d27",
-	raised: "#242533",
-	line: "rgba(225, 228, 255, 0.075)",
-	line2: "rgba(225, 228, 255, 0.14)",
-	text: "#e9e9f1",
-	muted: "#9c9eb0",
-	faint: "#62647a",
-	hover: "rgba(233, 233, 241, 0.07)",
-	press: "rgba(233, 233, 241, 0.12)",
+	bg: "#0a0a0a",
+	surface: "#141414",
+	surface2: "#1b1b1b",
+	raised: "#232323",
+	line: "rgba(255,255,255,0.08)",
+	line2: "rgba(255,255,255,0.14)",
+	text: "#ededed",
+	muted: "#9b9b9b",
+	faint: "#5e5e5e",
+	hover: "rgba(255,255,255,0.055)",
+	press: "rgba(255,255,255,0.09)",
 	danger: "#e5484d",
+	accent: "#ededed",
+	/** The palette is the dark one (shell/theme.ts applyTheme sets all of these). */
+	dark: true,
 };
 
 /** The same colours for the renderer: straight RGBA 0..1. */
@@ -30,7 +33,7 @@ export const font = (size: number, weight = 450) => `${weight} ${size}px "Geist 
 
 export const GHOST = new Path2D("M16 3.5C21.25 3.5 25 7.9 25 13.4V22.5C25 24.6 25.4 26.4 26.2 28.2C24.4 29.3 22 28.6 20.8 26.6C19.6 28.4 18 29.2 16 29.2C14 29.2 12.4 28.4 11.2 26.6C10 28.6 7.6 29.3 5.8 28.2C6.6 26.4 7 24.6 7 22.5V13.4C7 7.9 10.75 3.5 16 3.5ZM10.8 14.4A1.7 2.3 0 1 0 14.2 14.4A1.7 2.3 0 1 0 10.8 14.4ZM17.8 14.4A1.7 2.3 0 1 0 21.2 14.4A1.7 2.3 0 1 0 17.8 14.4Z");
 
-export type Glyph = "ghost" | "search" | "power" | "restart" | "network" | "offline" | "volume" | "close" | "max" | "restore" | "min" | "terminal" | "folder" | "globe" | "apps" | "chevron" | "desktop" | "settings" | "edit";
+export type Glyph = "ghost" | "search" | "power" | "restart" | "network" | "offline" | "volume" | "close" | "max" | "restore" | "min" | "terminal" | "folder" | "globe" | "apps" | "chevron" | "desktop" | "settings" | "edit" | "shards";
 
 /** A monochrome glyph in a `s`×`s` box at x, y, in the current strokeStyle/fillStyle. */
 export function glyph(g: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D, name: Glyph, x: number, y: number, s: number): void {
@@ -60,6 +63,7 @@ export function glyph(g: CanvasRenderingContext2D | OffscreenCanvasRenderingCont
 		case "terminal": p.roundRect(3, 4.5, 18, 15, 2.5); p.moveTo(7, 9.5); p.lineTo(10, 12); p.lineTo(7, 14.5); p.moveTo(12.5, 15); p.lineTo(16.5, 15); break;
 		case "folder": p.moveTo(3, 7); p.quadraticCurveTo(3, 5, 5, 5); p.lineTo(9.5, 5); p.lineTo(11.5, 7.5); p.lineTo(19, 7.5); p.quadraticCurveTo(21, 7.5, 21, 9.5); p.lineTo(21, 17); p.quadraticCurveTo(21, 19, 19, 19); p.lineTo(5, 19); p.quadraticCurveTo(3, 19, 3, 17); p.closePath(); break;
 		case "globe": p.arc(12, 12, 8.5, 0, Math.PI * 2); p.ellipse(12, 12, 3.8, 8.5, 0, 0, Math.PI * 2); p.moveTo(3.5, 12); p.lineTo(20.5, 12); break;
+		case "shards": for (const [a, b] of [[5, 8], [12, 8], [19, 8], [5, 16], [12, 16], [19, 16]]) p.moveTo(a! + 2.1, b!), p.arc(a!, b!, 2.1, 0, Math.PI * 2); g.fill(p); g.restore(); return;
 		case "apps": for (const [a, b] of [[5, 5], [13.5, 5], [5, 13.5], [13.5, 13.5]]) p.roundRect(a!, b!, 5.5, 5.5, 1.5); break;
 		case "chevron": p.moveTo(9.5, 6.5); p.lineTo(15, 12); p.lineTo(9.5, 17.5); break;
 		case "desktop": p.roundRect(3, 4.5, 18, 12, 2); p.moveTo(9, 20); p.lineTo(15, 20); p.moveTo(12, 16.5); p.lineTo(12, 20); break;
@@ -131,8 +135,9 @@ export class Layer {
 	}
 }
 
-/** Veil's wallpaper: near-black with a soft light from the top left, fine grain, and the ghost, faint, at the lower right. */
-export function wallpaper(w: number, h: number, dpr: number): OffscreenCanvas {
+/** Veil's wallpapers, all near-black: "glow" (a soft light from the top left and the ghost, faint, at the lower
+ * right), "plain", "dusk" (light rising from below) and "grid" (a fine grid of dots); each with fine grain. */
+export function wallpaper(w: number, h: number, dpr: number, style: "glow" | "plain" | "dusk" | "grid" = "glow"): OffscreenCanvas {
 	const c = new OffscreenCanvas(Math.round(w * dpr), Math.round(h * dpr));
 	const g = c.getContext("2d")!;
 	g.scale(dpr, dpr);
@@ -140,20 +145,38 @@ export function wallpaper(w: number, h: number, dpr: number): OffscreenCanvas {
 	g.fillRect(0, 0, w, h);
 	const glow = (x: number, y: number, r: number, a: number) => {
 		const gr = g.createRadialGradient(x, y, 0, x, y, r);
-		gr.addColorStop(0, `rgba(190, 194, 230, ${a})`);
-		gr.addColorStop(1, "rgba(190, 194, 230, 0)");
+		const tone = C.dark ? "255, 255, 255" : "0, 0, 0";
+		gr.addColorStop(0, `rgba(${tone}, ${C.dark ? a : a * 0.5})`);
+		gr.addColorStop(1, `rgba(${tone}, 0)`);
 		g.fillStyle = gr;
 		g.fillRect(0, 0, w, h);
 	};
-	glow(w * 0.12, h * 0.05, Math.max(w, h) * 0.75, 0.085);
-	glow(w * 0.95, h * 1.05, Math.max(w, h) * 0.55, 0.05);
-	const s = Math.min(w, h) * 0.42;
-	g.save();
-	g.translate(w - s * 0.92, h - s * 1.02);
-	g.scale(s / 32, s / 32);
-	g.fillStyle = "rgba(233, 233, 241, 0.035)";
-	g.fill(GHOST, "evenodd");
-	g.restore();
+	const ghost = (a: number) => {
+		const s = Math.min(w, h) * 0.42;
+		g.save();
+		g.translate(w - s * 0.92, h - s * 1.02);
+		g.scale(s / 32, s / 32);
+		g.fillStyle = C.dark ? `rgba(255, 255, 255, ${a})` : `rgba(0, 0, 0, ${a * 0.8})`;
+		g.fill(GHOST, "evenodd");
+		g.restore();
+	};
+	if (style === "glow") {
+		glow(w * 0.12, h * 0.05, Math.max(w, h) * 0.75, 0.085);
+		glow(w * 0.95, h * 1.05, Math.max(w, h) * 0.55, 0.05);
+		ghost(0.035);
+	} else if (style === "dusk") {
+		const lin = g.createLinearGradient(0, 0, 0, h);
+		lin.addColorStop(0, C.dark ? "#060606" : "#fafafa");
+		lin.addColorStop(1, C.dark ? "#161616" : "#e4e4e7");
+		g.fillStyle = lin;
+		g.fillRect(0, 0, w, h);
+		glow(w * 0.5, h * 1.15, Math.max(w, h) * 0.7, 0.11);
+	} else if (style === "grid") {
+		glow(w * 0.5, h * 0.4, Math.max(w, h) * 0.8, 0.05);
+		const step = 28;
+		g.fillStyle = C.dark ? "rgba(255, 255, 255, 0.07)" : "rgba(0, 0, 0, 0.09)";
+		for (let y = step / 2; y < h; y += step) for (let x = step / 2; x < w; x += step) g.fillRect(x - 0.75, y - 0.75, 1.5, 1.5);
+	}
 	const img = g.getImageData(0, 0, c.width, c.height);
 	const d = img.data;
 	let seed = 7;

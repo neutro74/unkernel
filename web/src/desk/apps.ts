@@ -55,6 +55,9 @@ export async function renameUser(vm: KernelHandle, name: string, full: string): 
 	if (r.exitCode) throw new Error(String(r.stderr).trim() || `exit ${r.exitCode}`);
 }
 
+/** Settings, the shell's sheet, as an app (in the start menu and the taskbar). */
+export const SETTINGS_APP: App = { id: "veil-settings", name: "Settings", generic: "Settings", comment: "Appearance, your account, apps and more", exec: "", icon: "", terminal: false, categories: ["Settings", "System"], wmClass: "", keywords: "preferences;options;theme;wallpaper;password;time;storage;about" };
+
 export const CATEGORIES: [string, string[]][] = [
 	["Internet", ["Network", "WebBrowser", "Email", "Chat"]],
 	["Development", ["Development", "IDE", "Programming"]],
@@ -72,6 +75,12 @@ export function categoryOf(a: App): string {
 }
 
 const LIST_SH = `for f in /usr/share/applications/*.desktop /usr/local/share/applications/*.desktop "$HOME"/.local/share/applications/*.desktop; do [ -r "$f" ] && printf '\\n@@FILE %s\\n' "$f" && cat "$f"; done`;
+
+/** Plain names for the image's own apps, as the start menu and the taskbar show them. */
+const NAMES: Record<string, string> = {
+	chromium: "Chromium", thunar: "Files", foot: "Terminal", galculator: "Calculator", "org.xfce.mousepad": "Text Editor",
+	"org.xfce.ristretto": "Image Viewer", mpv: "Media Player", xarchiver: "Archives", "xfce4-taskmanager": "Task Manager",
+};
 
 function parse(out: string): App[] {
 	const apps = new Map<string, App>();
@@ -91,7 +100,7 @@ function parse(out: string): App[] {
 		if (kv.OnlyShowIn && !/(^|;)(Veil|X-Veil)(;|$)/.test(kv.OnlyShowIn)) continue;
 		apps.set(id, {
 			id,
-			name: kv["Name[en_US]"] ?? kv["Name[en]"] ?? kv.Name,
+			name: NAMES[id] ?? kv["Name[en_US]"] ?? kv["Name[en]"] ?? kv.Name,
 			generic: kv["GenericName[en]"] ?? kv.GenericName ?? "",
 			comment: kv["Comment[en]"] ?? kv.Comment ?? "",
 			exec: kv.Exec.replace(/%[fFuUdDnNickvm]/g, "").replace(/%%/g, "%").trim(),
@@ -171,9 +180,9 @@ export async function prestart(vm: KernelHandle): Promise<void> {
 	const sh = `r=\${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 [ -S "$r/bus" ] || dbus-daemon --session --fork --address="unix:path=$r/bus" >/dev/null 2>&1
 ${BUS}
-pgrep -u "$(id -u)" -f '^foot --server' >/dev/null || setsid -f nice -n 10 foot --server >/dev/null 2>&1 </dev/null
+pgrep -u "$(id -u)" -f '^foot --server' >/dev/null || setsid -f foot --server >/dev/null 2>&1 </dev/null
 [ -n "$DBUS_SESSION_BUS_ADDRESS" ] && command -v thunar >/dev/null && ! pgrep -u "$(id -u)" -x thunar >/dev/null &&
-	setsid -f nice -n 10 thunar --daemon >/dev/null 2>&1 </dev/null
+	setsid -f thunar --daemon >/dev/null 2>&1 </dev/null
 exit 0`;
 	await vm.exec("sh", ["-lc", sh], { user: UID });
 }

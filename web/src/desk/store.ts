@@ -14,6 +14,7 @@ import type { KernelHandle } from "../sdk.ts";
 import type { App } from "./apps.ts";
 import type { ShellApp } from "./desktop.ts";
 import { C, fit, font, glyph, type Glyph } from "./ui.ts";
+import { veilIconBitmap } from "./shell/icons.ts";
 import catalogUrl from "./store/catalog.json?url";
 import atlasUrl from "./store/icons.webp?url";
 
@@ -37,6 +38,8 @@ interface Catalog {
 	icon: number;
 	cols: number;
 	popular: string[];
+	/** The "For developers" row (store-catalog.py DEV). */
+	dev?: string[];
 	apps: Item[];
 }
 
@@ -520,13 +523,13 @@ export class Store implements ShellApp {
 		const h = opts.h ?? 32;
 		const w = opts.w ?? Math.max(84, g.measureText(label).width + 32);
 		const on = this.hover === id && !!act;
-		const bg = kind === "primary" ? (on ? "#ffffff" : C.text) : kind === "secondary" ? (on ? "#2e2f40" : C.raised) : kind === "danger" ? (on ? "rgba(229, 72, 77, 0.16)" : "rgba(229, 72, 77, 0.07)") : "transparent";
+		const bg = kind === "primary" ? (on ? (C.dark ? "#ffffff" : "#2a2a2e") : C.text) : kind === "secondary" ? (on ? (C.dark ? "#2e2f40" : "#e4e4e8") : C.raised) : kind === "danger" ? (on ? "rgba(229, 72, 77, 0.16)" : "rgba(229, 72, 77, 0.07)") : "transparent";
 		g.fillStyle = bg;
 		g.beginPath();
 		g.roundRect(x, y, w, h, h / 2);
 		g.fill();
 		if (kind === "danger" || kind === "quiet") { g.strokeStyle = kind === "danger" ? "rgba(229, 72, 77, 0.45)" : C.line2; g.lineWidth = 1; g.stroke(); }
-		g.fillStyle = kind === "primary" ? C.bg : kind === "danger" ? "#ff9a9d" : kind === "quiet" ? C.muted : C.text;
+		g.fillStyle = kind === "primary" ? C.bg : kind === "danger" ? (C.dark ? "#ff9a9d" : "#c4373c") : kind === "quiet" ? C.muted : C.text;
 		g.textAlign = "center";
 		g.fillText(label, x + w / 2, y + h / 2 + 0.5);
 		g.textAlign = "left";
@@ -585,7 +588,7 @@ export class Store implements ShellApp {
 	}
 
 	private drawSide(g: Ctx, H: number, t: number): void {
-		g.fillStyle = "#111219";
+		g.fillStyle = C.dark ? "#111219" : "#f1f1f3";
 		g.fillRect(0, 0, SIDE, H);
 		g.fillStyle = C.line;
 		g.fillRect(SIDE - 1, 0, 1, H);
@@ -687,7 +690,7 @@ export class Store implements ShellApp {
 		// The search field: typing anywhere goes into it.
 		const sw = Math.min(300, w * 0.42), sx = x + w - sw, sh = 38, sy = cy - sh / 2;
 		const active = !!this.query;
-		g.fillStyle = active ? C.surface2 : "#111219";
+		g.fillStyle = active ? C.surface2 : C.dark ? "#111219" : "#f1f1f3";
 		g.beginPath();
 		g.roundRect(sx, sy, sw, sh, 10);
 		g.fill();
@@ -792,7 +795,7 @@ export class Store implements ShellApp {
 		if (!this.visible(y, CARD_H)) return;
 		const id = `app:${a.id}`;
 		const on = this.hover === id || this.hover === `act:${a.id}`;
-		g.fillStyle = on ? "#20212c" : C.surface2;
+		g.fillStyle = on ? (C.dark ? "#20212c" : "#ececef") : C.surface2;
 		g.beginPath();
 		g.roundRect(x, y, w, CARD_H, 12);
 		g.fill();
@@ -818,8 +821,8 @@ export class Store implements ShellApp {
 		const bh = 148;
 		if (this.visible(y, bh)) {
 			const grad = g.createLinearGradient(x, y, x + w, y + bh);
-			grad.addColorStop(0, "#1f2030");
-			grad.addColorStop(1, "#15161e");
+			grad.addColorStop(0, C.dark ? "#1f2030" : "#eef0fb");
+			grad.addColorStop(1, C.dark ? "#15161e" : "#f8f8fa");
 			g.fillStyle = grad;
 			g.beginPath();
 			g.roundRect(x, y, w, bh, 16);
@@ -829,7 +832,7 @@ export class Store implements ShellApp {
 			g.stroke();
 			g.font = font(22, 700);
 			g.fillStyle = C.text;
-			g.fillText("Apps for Veil Linux", x + 28, y + 48);
+			g.fillText("Apps for VeilOS", x + 28, y + 48);
 			g.font = font(13.5);
 			g.fillStyle = C.muted;
 			const iconsW = w >= 900 ? 5 * 78 : w >= 700 ? 3 * 78 : 0;
@@ -851,6 +854,14 @@ export class Store implements ShellApp {
 		y += 22;
 		y = this.grid(g, cat.popular.map((id) => this.byId.get(id)!).filter(Boolean), x, y, w);
 		y += 36;
+		if (cat.dev?.length) {
+			g.font = font(16, 650);
+			g.fillStyle = C.text;
+			g.fillText("For developers", x, y);
+			y += 22;
+			y = this.grid(g, cat.dev.map((id) => this.byId.get(id)!).filter(Boolean), x, y, w);
+			y += 36;
+		}
 		g.font = font(16, 650);
 		g.fillStyle = C.text;
 		g.fillText("Categories", x, y);
@@ -862,7 +873,7 @@ export class Store implements ShellApp {
 			if (!this.visible(cy, ch)) return;
 			const id = `tile:${c}`;
 			const on = this.hover === id;
-			g.fillStyle = on ? "#20212c" : C.surface2;
+			g.fillStyle = on ? (C.dark ? "#20212c" : "#ececef") : C.surface2;
 			g.beginPath();
 			g.roundRect(cx, cy, cw, ch, 12);
 			g.fill();
@@ -896,7 +907,7 @@ export class Store implements ShellApp {
 		g.lineWidth = 1;
 		g.stroke();
 		const title = busy ? (job!.kind === "check" ? "Checking for updates…" : "Updating…")
-			: !this.checked ? "Not checked yet" : n ? `${n} update${n === 1 ? "" : "s"} available` : "Veil Linux is up to date";
+			: !this.checked ? "Not checked yet" : n ? `${n} update${n === 1 ? "" : "s"} available` : "VeilOS is up to date";
 		const sub = busy ? `${job!.status}${job!.progress > 0 ? ` · ${Math.round(job!.progress * 100)}%` : ""}`
 			: job?.state === "failed" ? `The last try failed: ${job.error}`
 			: this.checked ? `Last checked ${ago(this.checked)}. The Store checks once a day while it's open.` : "Updates come from Debian. The Store checks once a day while it's open.";
@@ -909,7 +920,7 @@ export class Store implements ShellApp {
 		g.fillStyle = C.text;
 		g.fillText(title, x + 72, y + ph / 2 - 12);
 		g.font = font(13);
-		g.fillStyle = job?.state === "failed" && !busy ? "#ff9a9d" : C.muted;
+		g.fillStyle = job?.state === "failed" && !busy ? (C.dark ? "#ff9a9d" : "#c4373c") : C.muted;
 		g.fillText(fit(g, sub, w - 72 - 300), x + 72, y + ph / 2 + 13);
 		if (busy) {
 			const bw = Math.min(260, w * 0.3);
@@ -962,7 +973,7 @@ export class Store implements ShellApp {
 		y += 20;
 		g.font = font(12.5);
 		g.fillStyle = C.faint;
-		g.fillText(fit(g, "Veil Linux itself (its system image) updates with Veil: there's nothing to do here for that.", w), x, y);
+		g.fillText(fit(g, "VeilOS itself (its system image) updates with Veil: there's nothing to do here for that.", w), x, y);
 		return y + 20;
 	}
 
@@ -993,7 +1004,7 @@ export class Store implements ShellApp {
 			g.lineWidth = 1;
 			g.stroke();
 			g.font = font(13);
-			g.fillStyle = "#ffb3b5";
+			g.fillStyle = C.dark ? "#ffb3b5" : "#c4373c";
 			g.fillText(fit(g, `Couldn't ${j.kind}: ${j.error ?? ""}`, w - 36), x + 18, y + 22.5);
 			y += 62;
 		}
@@ -1025,7 +1036,7 @@ export class Store implements ShellApp {
 		for (const para of (a.d || a.s).split("\n\n")) {
 			for (const line of wrap(g, para, tw)) {
 				if (this.visible(y - 12, 24)) {
-					g.fillStyle = line.startsWith("• ") ? C.text : "#c9cad6";
+					g.fillStyle = line.startsWith("• ") ? C.text : C.dark ? "#c9cad6" : "#3f3f46";
 					g.fillText(line, x, y);
 				}
 				y += 22;
@@ -1044,34 +1055,7 @@ class AptError extends Error {
 	}
 }
 
-/** The Store's icon: a bag, monochrome. */
+/** The Store's icon (VeilOS's own, as in the taskbar), for its window's frame. */
 export function storeIcon(px: number): Promise<ImageBitmap> {
-	const c = new OffscreenCanvas(px, px);
-	const g = c.getContext("2d")!;
-	const s = px / 64;
-	g.scale(s, s);
-	g.fillStyle = "#e9e9f1";
-	g.beginPath();
-	g.roundRect(6, 6, 52, 52, 14);
-	g.fill();
-	g.strokeStyle = "#15161e";
-	g.lineWidth = 3.6;
-	g.lineJoin = "round";
-	g.lineCap = "round";
-	g.beginPath();
-	g.moveTo(20, 26);
-	g.lineTo(44, 26);
-	g.lineTo(46, 46);
-	g.quadraticCurveTo(46.3, 49, 43.2, 49);
-	g.lineTo(20.8, 49);
-	g.quadraticCurveTo(17.7, 49, 18, 46);
-	g.closePath();
-	g.stroke();
-	g.beginPath();
-	g.moveTo(26, 30);
-	g.lineTo(26, 22);
-	g.arc(32, 22, 6, Math.PI, 0);
-	g.lineTo(38, 30);
-	g.stroke();
-	return createImageBitmap(c);
+	return veilIconBitmap(STORE_APP, true, px);
 }
