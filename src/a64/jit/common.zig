@@ -110,7 +110,17 @@ pub fn local(slot: u8) u32 {
 }
 
 /// Push the 64-bit value of slot `slot` (XZR: 0).
+fn inMem(e: *Emit, slot: u8) bool {
+    return slot < 32 and e.x.memregs & (@as(u32, 1) << @intCast(slot)) != 0;
+}
+
 pub fn get(e: *Emit, slot: u8) void {
+    if (inMem(e, slot)) {
+        e.get(jc.l_x);
+        e.addr();
+        e.mem(W.i64_load, 3, off(slot));
+        return;
+    }
     if (e.simd and isV(slot)) {
         e.get(vloc((slot - ops.v0_slot) / 2));
         e.vlane(S.i64x2_extract_lane, (slot - ops.v0_slot) & 1);
@@ -119,6 +129,15 @@ pub fn get(e: *Emit, slot: u8) void {
 
 /// Pop the i64 on the stack into slot `slot` (XZR: dropped).
 pub fn set(e: *Emit, slot: u8) void {
+    if (inMem(e, slot)) {
+        // The register's own local (unused while it lives in memory) holds the value.
+        e.set(local(slot));
+        e.get(jc.l_x);
+        e.addr();
+        e.get(local(slot));
+        e.mem(W.i64_store, 3, off(slot));
+        return;
+    }
     if (e.simd and isV(slot)) {
         const l = vloc((slot - ops.v0_slot) / 2);
         e.set(l_vtmp);

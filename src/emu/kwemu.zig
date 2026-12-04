@@ -23,7 +23,7 @@ const core = @import("../cpu/core.zig");
 const c = @import("kw_h"); // include/kw_emu.h via translate-c
 
 pub const abi_version: u32 = 4;
-pub const cpu_size: usize = 9 << 20;
+pub const cpu_size: usize = 48 << 20;
 
 pub const Event = extern struct {
     kind: u32 = 0,
@@ -40,8 +40,11 @@ const tlb_bits = 8;
 const tlb_n = 1 << tlb_bits;
 /// Data TLB entries (read and write each). The JIT derives its index mask
 /// from the array length.
-const dtlb_bits = 10;
+const dtlb_bits = 14;
 const dtlb_n = 1 << dtlb_bits;
+/// Data-TLB indices filled since the last flushAll, so that flushes and
+/// code marks visit those alone; past `fill_cap` fills they visit them all.
+const fill_cap = 2048;
 const invalid_tag = std.math.maxInt(u64);
 /// Write-TLB tag flag: the page holds decoded code, so stores must take the
 /// slow path (which invalidates the affected blocks). Never matches a vpn.
@@ -57,6 +60,7 @@ const Tlb = extern struct { tag: u64, add: u64 };
 /// other, and every refill gets a new generation, so all their blocks would
 /// be revalidated again and again.
 const XTlb = extern struct { tag: u64, add: u64, gen: u64, _pad: u64 = 0 };
+
 
 const pte_v: u64 = 1 << 0;
 const pte_r: u64 = 1 << 1;
@@ -104,7 +108,7 @@ const ppn_mask: u64 = (1 << 44) - 1;
 
 /// Block table: 2-way set associative (a pair of hot blocks whose pcs
 /// collide must not evict each other forever).
-const nsets = 16384;
+const nsets = 65536;
 const nblocks = 2 * nsets;
 /// Op arena (16 bytes per op, 7 MiB). With 128K ops, node's startup
 /// filled it every ~2M instructions (about 270 resets per `npx --version`,
@@ -114,11 +118,14 @@ const nblocks = 2 * nsets;
 /// compiled (`tenure`). A full nursery is reset without touching compiled
 /// code (`resetNursery`); the tenured part is a ring whose oldest blocks
 /// make room (their code is dropped).
-const nops = 448 * 1024;
+pub const nops = 2048 * 1024;
 /// The tenured ring's size in ops (the nursery has the rest, 320K): it holds
 /// the compiled set of one run of a Bun-based program, and a smaller
 /// nursery made npm slower (a64/performance.md, Tenured ring).
-pub const ten_default = 128 * 1024;
+pub const ten_default = 512 * 1024;
+comptime {
+    std.debug.assert(std.math.isPowerOfTwo(ten_default)); // ten_mask
+}
 /// Tenured ops are numbered on from Priv.nursery for good (Block.op; the
 /// ring position is that number modulo the ring's size, `opIndex`), so a
 /// number names one copy and a module's member check (jitcore.zig,
@@ -303,6 +310,8 @@ const Priv = extern struct {
     stats: Stats,
     tlb_r: [dtlb_n]Tlb,
     tlb_w: [dtlb_n]Tlb,
+    filled: [fill_cap]u16,
+    nfilled: u32,
     tlb_x: [2 * tlb_n]XTlb,
     marks: [nmarks]Mark,
     blocks: [nblocks]Block,
@@ -352,15 +361,32 @@ pub const Cpu = extern struct {
 
     pub fn flushAll(self: *Cpu) void {
         // Volatile stores: keep LLVM from turning this into a memset call.
-        inline for (.{ &self.priv.tlb_r, &self.priv.tlb_w }) |tlb| {
-            const p: [*]volatile Tlb = tlb;
-            for (0..dtlb_n) |i| p[i].tag = invalid_tag;
+        const r: [*]volatile Tlb = &self.priv.tlb_r;
+        const w: [*]volatile Tlb = &self.priv.tlb_w;
+        for (0..self.dslots()) |k| {
+            const i = self.dslot(k);
+            r[i].tag = invalid_tag;
+            w[i].tag = invalid_tag;
         }
+        self.priv.nfilled = 0;
         const x: [*]volatile XTlb = &self.priv.tlb_x;
         for (0..2 * tlb_n) |i| {
             x[i].tag = invalid_tag;
             x[i].gen = 0;
         }
+    }
+
+    /// The data-TLB indices that may hold an entry: dslot(k) for k < dslots().
+    fn dslots(self: *const Cpu) usize {
+        return if (self.priv.nfilled > fill_cap) dtlb_n else self.priv.nfilled;
+    }
+    fn dslot(self: *const Cpu, k: usize) usize {
+        return if (self.priv.nfilled > fill_cap) k else self.priv.filled[k];
+    }
+    fn filledAt(self: *Cpu, d: usize) void {
+        const n = self.priv.nfilled;
+        if (n < fill_cap) self.priv.filled[n] = @intCast(d);
+        if (n <= fill_cap) self.priv.nfilled = n + 1;
     }
 
     pub fn flushRange(self: *Cpu, start: u64, end: u64) void {
@@ -511,9 +537,11 @@ pub const Cpu = extern struct {
         const vpn = va >> page_shift;
         const i: usize = @intCast(vpn & (tlb_n - 1));
         const add = host -% (vpn << page_shift);
+        const d: usize = @intCast(vpn & (dtlb_n - 1));
+        if (access != .exec) self.filledAt(d);
         switch (access) {
-            .read => self.priv.tlb_r[@intCast(vpn & (dtlb_n - 1))] = .{ .tag = vpn, .add = add },
-            .write => self.priv.tlb_w[@intCast(vpn & (dtlb_n - 1))] = .{ .tag = if (self.isMarked(host)) vpn | code_flag else vpn, .add = add },
+            .read => self.priv.tlb_r[d] = .{ .tag = vpn, .add = add },
+            .write => self.priv.tlb_w[d] = .{ .tag = if (self.isMarked(host)) vpn | code_flag else vpn, .add = add },
             .exec => {
                 const x = self.priv.tlb_x[2 * i ..][0..2];
                 if (x[0].tag != invalid_tag) x[1] = x[0];
@@ -588,7 +616,8 @@ pub const Cpu = extern struct {
     /// page that gets its first marked chunk take the slow path from now on.
     fn markCode(self: *Cpu, page: u64, mask: u64) void {
         if (!self.markChunks(page, mask)) return;
-        for (&self.priv.tlb_w) |*e| {
+        for (0..self.dslots()) |k| {
+            const e = &self.priv.tlb_w[self.dslot(k)];
             if (e.tag != invalid_tag and e.tag & code_flag == 0 and (e.tag << page_shift) +% e.add == page)
                 e.tag |= code_flag;
         }
@@ -711,7 +740,8 @@ pub const Cpu = extern struct {
         }
         // Stores into the marked pages take the slow path (markCode does
         // this per page).
-        for (&self.priv.tlb_w) |*e| {
+        for (0..self.dslots()) |k| {
+            const e = &self.priv.tlb_w[self.dslot(k)];
             if (e.tag != invalid_tag and e.tag & code_flag == 0 and self.isMarked((e.tag << page_shift) +% e.add))
                 e.tag |= code_flag;
         }
@@ -1004,6 +1034,7 @@ pub fn cpuInit(cpu: *Cpu) void {
     cpu.priv.gen = 1;
     cpu.priv.nursery = nops - ten_default;
     cpu.priv.ten_mask = ten_default - 1;
+    cpu.priv.nfilled = fill_cap + 1; // every entry is still zero, not invalid
     cpu.flushAll();
     cpu.resetCache();
     if (jc.enabled) jc.init(cpu);
@@ -1020,10 +1051,11 @@ pub fn clearReservation(cpu: *Cpu) void {
 }
 
 /// kw_host_reset: the memory now belongs to a new module instance, whose
-/// table holds the stubs again. Forget compiled code without freeing it,
-/// ask the new host for its JIT, then drop every decoded block.
+/// table holds the stubs again. Forget compiled code without freeing it and
+/// ask the new host for its JIT; the decoded blocks stay when the JIT can
+/// compile them again (jc.forgetHost), else every one is dropped.
 pub fn hostReset(cpu: *Cpu) void {
-    if (jc.enabled) jc.forgetHost(cpu);
+    if (jc.enabled and jc.forgetHost(cpu)) return;
     cpu.resetCache();
 }
 

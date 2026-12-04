@@ -157,6 +157,18 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(a64_classify);
 
+    // What an ahead-of-time translator would see in an A64 ELF (src/a64/aotscan.zig).
+    const a64_aotscan = b.addExecutable(.{
+        .name = "kwemu-a64-aotscan",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/a64_aotscan.zig"),
+            .target = native,
+            .optimize = optimize,
+            .imports = &.{ .{ .name = "kw_h", .module = kw_h_native }, .{ .name = "kwemu_options", .module = kw_opts_mod } },
+        }),
+    });
+    b.installArtifact(a64_aotscan);
+
     // ---- tests -------------------------------------------------------------------
     // A64 guests under kwemu (native and wasm64) against qemu-aarch64 (the
     // comparison is skipped, with a note, without qemu-aarch64 on PATH).

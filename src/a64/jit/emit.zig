@@ -115,6 +115,11 @@ pub const EmitExt = struct {
     stale: bool = false,
     member: []const Op = &.{},
     scalar_end: usize = 0,
+    /// X registers (bits 0..31) the module keeps in kw_regs instead of
+    /// locals: the less used ones, so the engine has fewer locals to keep
+    /// in host registers (`pickMemRegs`, decided at the first prologue).
+    memregs: u32 = 0,
+    regs_decided: bool = false,
     alu: alu.Ext = .{},
     bits: bits.Ext = .{},
     mem: mem.Ext = .{},
@@ -154,6 +159,12 @@ pub fn supported(o: Op) bool {
         .branch => branch.supported(o),
         .none => jc.table_ok or gen.decode(o.aux()) != null or atomic.decode(o.aux()) != null or xzrLoad(o) != null or vec.decode(o.aux()) != null,
     };
+}
+
+/// A `generic` op the JIT translates inline (on a host with SIMD) rather
+/// than calling the interpreter for it (`emitOp`'s choice; kwemu-a64-aotscan).
+pub fn inlineGeneric(o: Op) bool {
+    return gen.decode(o.aux()) != null or atomic.decode(o.aux()) != null or xzrLoad(o) != null or vec.decode(o.aux()) != null;
 }
 
 pub fn usage(o: Op) Use {
@@ -240,7 +251,7 @@ fn spill(e: *Emit, u: Use) void {
     e.site = 4;
     alu.sync(e);
     for (0..32) |s| {
-        if (u.write & (@as(u32, 1) << @intCast(s)) != 0) store(e, W.i64_store, 3, @intCast(s), cm.local(@intCast(s)));
+        if (u.write & ~e.x.memregs & (@as(u32, 1) << @intCast(s)) != 0) store(e, W.i64_store, 3, @intCast(s), cm.local(@intCast(s)));
     }
     for (0..32) |n| {
         if (u.vwrite & (@as(u32, 1) << @intCast(n)) != 0) cm.storeV(e, @intCast(n));
@@ -365,8 +376,46 @@ fn store(e: *Emit, opc: u8, alignment: u8, slot: u8, l: u32) void {
     e.mem(opc, alignment, cm.off(slot));
 }
 
-pub fn prologue(e: *Emit, use: Use) void {
+/// How many X registers a module keeps in locals (the most used ones).
+pub const keep_regs: u32 = 6;
+
+/// Count each X register's uses over the module's ops (a region's members,
+/// else the block being compiled) and put all but the `keep_regs` most used
+/// in memory.
+fn pickMemRegs(e: *Emit, use: Use) void {
+    e.x.regs_decided = true;
     const live = use.read | use.write;
+    if (@popCount(live) <= keep_regs) return;
+    var cnt: [32]u32 = @splat(0);
+    const count = struct {
+        fn f(c: *[32]u32, o: []const Op) void {
+            for (o) |x| {
+                if (!supported(x)) break;
+                const u = usage(x);
+                for (0..32) |s| {
+                    if ((u.read | u.write) & (@as(u32, 1) << @intCast(s)) != 0) c[s] += 1;
+                }
+            }
+        }
+    }.f;
+    if (e.rg) |rg| {
+        for (0..rg.n) |m| count(&cnt, ops(rg.cpu, rg.block(m)));
+    } else count(&cnt, e.x.member);
+    var mem_mask: u32 = live;
+    for (0..keep_regs) |_| {
+        var best: ?usize = null;
+        for (0..32) |s| {
+            if (mem_mask & (@as(u32, 1) << @intCast(s)) == 0) continue;
+            if (best == null or cnt[s] > cnt[best.?]) best = s;
+        }
+        if (best) |b| mem_mask &= ~(@as(u32, 1) << @intCast(b)) else break;
+    }
+    e.x.memregs = mem_mask;
+}
+
+pub fn prologue(e: *Emit, use: Use) void {
+    if (!e.x.regs_decided) pickMemRegs(e, use);
+    const live = (use.read | use.write) & ~e.x.memregs;
     for (0..32) |s| {
         if (live & (@as(u32, 1) << @intCast(s)) != 0) load(e, W.i64_load, 3, @intCast(s), cm.local(@intCast(s)));
     }
@@ -381,7 +430,7 @@ pub fn prologue(e: *Emit, use: Use) void {
 
 pub fn epilogue(e: *Emit, use: Use) void {
     for (0..32) |s| {
-        if (use.write & (@as(u32, 1) << @intCast(s)) != 0) store(e, W.i64_store, 3, @intCast(s), cm.local(@intCast(s)));
+        if (use.write & ~e.x.memregs & (@as(u32, 1) << @intCast(s)) != 0) store(e, W.i64_store, 3, @intCast(s), cm.local(@intCast(s)));
     }
     for (0..32) |n| {
         if (use.vwrite & (@as(u32, 1) << @intCast(n)) != 0) cm.storeV(e, @intCast(n));

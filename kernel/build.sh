@@ -247,8 +247,19 @@ kwemu_obj() {
 		# Always run it: zig build is incremental and keeps libkwemu.a current
 		# (also after a `zig build` or `zig build test` without the JIT option).
 		need_zig
+		# KWEMU_JIT_THRESHOLD=N: blocks are compiled after N retired instructions (jitcore.zig, When).
+		[ -z "${KWEMU_JIT_THRESHOLD:-}" ] || flags+=("-Dkwemu-jit-threshold=$KWEMU_JIT_THRESHOLD")
 		(cd "$root" && "$zig" build "$(kwemu_jit_flag)" "${flags[@]}" --prefix "$prefix" >&2) || return 1
 		k="$prefix/lib/libkwemu.a"
+		# zig installs a cached library with the cache's older mtime, so make
+		# would keep a kernel linked with another configuration: touch it when
+		# its content changed since the last link.
+		local sum
+		sum=$(sha256sum "$k" | cut -d' ' -f1)
+		if [ "$(cat "$k.linked" 2>/dev/null)" != "$sum" ]; then
+			touch "$k"
+			echo "$sum" >"$k.linked"
+		fi
 	fi
 	if [ ! -f "$k" ]; then
 		echo "no kwemu library at $k (KWEMU=none links a stub that cannot run user code)" >&2

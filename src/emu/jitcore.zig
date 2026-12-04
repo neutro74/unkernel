@@ -72,7 +72,7 @@ pub const enabled = options.jit and builtin.cpu.arch == .wasm64;
 /// Table slots (stub functions) owned by kwemu.
 pub const npool = 1024;
 /// Module emit buffer.
-pub const buf_size = 32 * 1024;
+pub const buf_size = 128 * 1024;
 /// Largest `jl` passed in (keeps `jl << 8` in 63 bits).
 pub const max_jl: u64 = (1 << 55) - 1;
 /// Result codes (low 8 bits of `enter`'s result): below code_done, op k
@@ -144,7 +144,10 @@ pub var simd_ok: bool = false;
 /// like `table_ok`.
 pub var fma_ok: bool = false;
 /// Most blocks in one compiled region (see "regions" below).
-pub const max_members = 16;
+pub const max_members = 48;
+comptime {
+    std.debug.assert(max_members < 64); // region masks are u64
+}
 /// A region compiled for a page also takes the blocks of that page that have
 /// counted at least threshold >> warm_shift towards the compile threshold
 /// (`pageWarm`).
@@ -236,7 +239,7 @@ pub const State = if (enabled) extern struct {
     /// Per pool entry: block index + 1 of each region member (0: none).
     /// A member that was re-decoded since is dead: its `st` no longer
     /// names this entry, and the region's code never enters it again.
-    members: [npool][max_members]u16,
+    members: [npool][max_members]u32,
     /// Per pool entry: the low 16 bits of each member's `op` when it was
     /// compiled (its code is that decode; see `noteHot`).
     member_op: [npool][max_members]u16,
@@ -244,7 +247,7 @@ pub const State = if (enabled) extern struct {
     /// first compiled for); | page_closed when it takes no further members.
     page: [npool]u64,
     /// Per pool entry: module size in bytes.
-    size: [npool]u16,
+    size: [npool]u32,
     /// AES tables the compiled AES ops read cpu-relative (`AesTab`;
     /// A64's AESE/AESD/AESMC/AESIMC).
     aes: AesTab,
@@ -337,13 +340,19 @@ pub fn costShift(st: *State, r: i32) void {
 }
 
 /// kw_host_reset: the host that compiled the slots is gone. Forget every
-/// slot without kw_host_jit_free and ask the new host. The caller then
-/// drops all blocks (resetCache), which finds no slot left to free.
-pub fn forgetHost(cpu: *Cpu) void {
+/// slot without kw_host_jit_free and ask the new host. Returns whether the
+/// decoded blocks may stay (a restored machine's are exact: the memory is
+/// the snapshot's): a block that was compiled then compiles at its next
+/// pass, the others keep their countdown, so a resumed machine does not
+/// interpret again what it had compiled. Otherwise (the old host had no
+/// JIT, so every block is `never`) the caller drops all blocks
+/// (resetCache), which finds no slot left to free.
+pub fn forgetHost(cpu: *Cpu) bool {
     const st = &cpu.priv.jit;
+    const keep = st.caps & cap_available != 0;
     // Volatile stores: no memset import in the wasm object.
     const owner: *volatile [npool]u32 = &st.owner;
-    const members: *volatile [npool][max_members]u16 = &st.members;
+    const members: *volatile [npool][max_members]u32 = &st.members;
     for (0..npool) |i| {
         owner[i] = 0;
         for (0..max_members) |j| members[i][j] = 0;
@@ -351,10 +360,11 @@ pub fn forgetHost(cpu: *Cpu) void {
     // No block may name a slot any more: re-decoding one would free it.
     const bs: [*]volatile Block = &cpu.priv.blocks;
     for (0..cpu.priv.blocks.len) |i| {
-        bs[i].jx.st = never;
+        if (!keep) bs[i].jx.st = never else if (bs[i].jx.st >= compiled) bs[i].jx.st = 1;
         bs[i].jx.hits = 0;
     }
     askHost(st);
+    return keep and st.caps & cap_available != 0;
 }
 
 /// Called by kw_cpu_init after the block has been zeroed.
@@ -469,7 +479,7 @@ pub fn evict(cpu: *Cpu, b: *Block) void {
 
 noinline fn dropMember(cpu: *Cpu, b: *Block, why: Why) void {
     const i = b.jx.st & slot_mask;
-    const me: u16 = @intCast(blockIndex(cpu, b) + 1);
+    const me: u32 = @intCast(blockIndex(cpu, b) + 1);
     b.jx.st = never;
     for (cpu.priv.jit.members[i]) |m| {
         if (m != 0 and m != me and slotOf(&cpu.priv.blocks[m - 1]) == i + 1) return;
@@ -1547,14 +1557,14 @@ pub fn Jit(comptime I: type) type {
                 e.get(l_cpu);
                 e.addr();
                 e.mem(W.i64_load32_u, 2, jit_off + @offsetOf(State, "grow_threshold"));
-                // max(1, size >> 10)
+                // max(1, size >> 10) (size: [npool]u32)
                 e.get(l_cpu);
                 e.get(own);
-                e.k64(1);
+                e.k64(2);
                 e.op(W.i64_shl);
                 e.op(W.i64_add);
                 e.addr();
-                e.mem(W.i64_load16_u, 1, jit_off + @offsetOf(State, "size"));
+                e.mem(W.i64_load32_u, 2, jit_off + @offsetOf(State, "size"));
                 e.k64(10);
                 e.op(W.i64_shr_u);
                 e.set(I.l_va);
@@ -2147,31 +2157,31 @@ pub fn Jit(comptime I: type) type {
         fn emitRegionV2(cpu: *Cpu, rg: *Region) Error!?usize {
             const n = rg.n;
             // Edges and their transitive closure (n <= max_members bits).
-            var reach: [max_members]u32 = undefined;
+            var reach: [max_members]u64 = undefined;
             for (0..n) |m| {
                 const b = rg.block(m);
-                var r: u32 = 0;
+                var r: u64 = 0;
                 const all = I.ops(cpu, b);
                 for (all) |o| {
                     if (!I.supported(o)) break;
                     const ed = I.clusterEdges(o, b);
-                    if (ed.all) r |= (@as(u32, 1) << @intCast(n)) - 1;
+                    if (ed.all) r |= (@as(u64, 1) << @intCast(n)) - 1;
                     for (ed.t) |t| if (t) |pc| if (rg.memberAt(pc)) |x| {
-                        r |= @as(u32, 1) << @intCast(x);
+                        r |= @as(u64, 1) << @intCast(x);
                     };
                 }
                 reach[m] = r;
             }
             for (0..n) |k| for (0..n) |i| {
-                if (reach[i] & (@as(u32, 1) << @intCast(k)) != 0) reach[i] |= reach[k];
+                if (reach[i] & (@as(u64, 1) << @intCast(k)) != 0) reach[i] |= reach[k];
             };
             var nc: u8 = 0;
             var size: [max_members]u8 = undefined;
             for (0..n) |m| {
-                const me = @as(u32, 1) << @intCast(m);
+                const me = @as(u64, 1) << @intCast(m);
                 var c: ?u8 = null;
                 for (0..m) |j| {
-                    const jb = @as(u32, 1) << @intCast(j);
+                    const jb = @as(u64, 1) << @intCast(j);
                     if (reach[m] & jb != 0 and reach[j] & me != 0) {
                         c = rg.cl[j];
                         break;
