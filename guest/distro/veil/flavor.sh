@@ -13,19 +13,27 @@ flavor_shell=/usr/bin/fish
 #     about a minute), with Mesa's EGL and GLES for the GPU and libva for
 #     video, which it loads but does not depend on
 #   desktop apps: files, text, pictures, PDFs, video and music, a calculator,
-#     archives, and the pieces that make them behave (thumbnails, trash,
-#     opening links), plus fonts with emoji
-#   building things: C and C++, make, CMake, gdb, git, Python with pip and
-#     venv, Rust, Go, Java (Node is from nodejs.org, below)
-#   everyday tools: search, JSON, SQLite, archives, ssh, rsync, downloads
-flavor_packages="fish fastfetch nano micro foot wl-clipboard
+#     archives, documents and spreadsheets, drawing, screenshots, a task
+#     manager, and the pieces that make them behave (thumbnails, trash,
+#     opening links, the usual home folders), plus fonts with emoji
+#   building things: C and C++ (GCC and Clang), make, CMake, Meson, Ninja,
+#     autotools, gdb, Valgrind, strace, git with LFS and GitHub's CLI,
+#     Python with pip, venv and headers, Rust, Go, Java, Ruby, PHP, Lua
+#     (Node is from nodejs.org, below), Neovim and Geany, ShellCheck
+#   everyday tools: search, JSON, SQLite and PostgreSQL clients, archives,
+#     ssh, rsync, downloads, HTTPie, ping and friends, manual pages, ffmpeg
+#     and ImageMagick
+flavor_packages="fish fastfetch nano micro neovim foot wl-clipboard
 	chromium libegl1 libegl-mesa0 libgles2 libva2 libva-drm2
-	thunar tumbler gvfs xdg-utils mousepad ristretto evince mpv galculator xarchiver
+	thunar tumbler gvfs xdg-utils xdg-user-dirs mousepad ristretto evince mpv galculator xarchiver
+	abiword gnumeric drawing grim slurp xfce4-taskmanager
 	fonts-liberation fonts-dejavu-core fonts-noto-color-emoji
-	build-essential cmake pkg-config gdb git python3 python3-pip python3-venv python-is-python3
-	cargo golang-go default-jdk-headless
-	ripgrep fd-find bat tree jq sqlite3 zip p7zip-full rsync openssh-client bind9-dnsutils netcat-openbsd
-	btop ncdu tealdeer yt-dlp"
+	build-essential clang clangd cmake meson ninja-build autoconf automake libtool pkg-config gdb valgrind strace ltrace
+	git git-lfs gh python3 python3-pip python3-venv python3-dev python-is-python3
+	cargo golang-go default-jdk-headless ruby php-cli lua5.4 geany shellcheck
+	ripgrep fd-find bat tree jq sqlite3 postgresql-client zip p7zip-full rsync openssh-client bind9-dnsutils netcat-openbsd
+	iputils-ping traceroute whois lsof psmisc bc dos2unix file httpie man-db manpages manpages-dev
+	ffmpeg imagemagick btop ncdu tealdeer yt-dlp"
 flavor_packages=$(echo $flavor_packages)
 flavor_install_timeout=7200
 # The warm set (guest/lib/image.sh) beyond apt's: what opening the terminal,
@@ -48,4 +56,29 @@ flavor_stage() {
 	mkdir -p "$stage/usr/local/share/doc/node"
 	cp "$x/LICENSE" "$stage/usr/local/share/doc/node/"
 	rm -rf "$x"
+}
+
+# VeilOS: Debian underneath (ID_LIKE and the codename keep apt, scripts that
+# ask "is this Debian?" and lsb_release working), Veil's name on top.
+flavor_finish() {
+	local deb
+	deb=$(. "$stage/usr/lib/os-release" && echo "$DEBIAN_VERSION_FULL")
+	rm -f "$stage/etc/os-release"
+	cat > "$stage/usr/lib/os-release" <<-OS
+	PRETTY_NAME="VeilOS"
+	NAME="VeilOS"
+	VERSION_ID="1.0"
+	VERSION="1.0 (Debian $deb)"
+	VERSION_CODENAME=trixie
+	DEBIAN_VERSION_FULL=$deb
+	ID=veilos
+	ID_LIKE=debian
+	LOGO=veilos
+	OS
+	ln -s ../usr/lib/os-release "$stage/etc/os-release"
+	printf 'VeilOS \\n \\l\n\n' > "$stage/etc/issue"
+	printf 'VeilOS\n' > "$stage/etc/issue.net"
+	# man-db rebuilds its index after every apt install, which takes long
+	# emulated; man still finds every page without it.
+	rm -f "$stage/var/lib/man-db/auto-update"
 }

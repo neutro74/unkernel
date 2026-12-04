@@ -38,6 +38,11 @@ POPULAR = [
 	"supertuxkart", "luanti", "gnome-chess", "gnome-mines", "aisleriot", "shotwell", "rhythmbox", "gnome-calculator",
 	"libreoffice-calc", "libreoffice-impress", "pinta", "kolourpaint", "mgba-qt", "dosbox", "openttd", "0ad",
 ]
+# The Store's "For developers" row, in this order, where the catalog has them.
+DEV = [
+	"kate", "gnome-builder", "qtcreator", "meld", "gitg", "sqlitebrowser", "wireshark", "thonny",
+	"spyder", "kdevelop", "ghex", "okteta", "heaptrack-gui", "d-spy", "glade", "arduino", "godot3", "poedit",
+]
 
 
 def fetch(name: str) -> str:
@@ -141,19 +146,22 @@ def main() -> None:
 		atlas.paste(img, ((i % ATLAS_COLS) * ICON, (i // ATLAS_COLS) * ICON))
 
 	listed = sorted(apps.values(), key=lambda a: a["n"].lower())
-	rank = {p: i for i, p in enumerate(POPULAR)}
-	popular = [a["id"] for a in sorted((a for a in listed if a["p"] in rank), key=lambda a: rank[a["p"]])]
-	seen, top = set(), []
-	for i in popular:
-		p = apps[i]["p"]
-		if p not in seen:
-			seen.add(p)
-			top.append(i)
+	def picks(order: list[str]) -> list[str]:
+		"""The ids of the apps of the packages in `order`, in that order, one per package."""
+		rank = {p: i for i, p in enumerate(order)}
+		seen, out = set(), []
+		for a in sorted((a for a in listed if a["p"] in rank), key=lambda a: rank[a["p"]]):
+			if a["p"] not in seen:
+				seen.add(a["p"])
+				out.append(a["id"])
+		return out
+
+	top, dev = picks(POPULAR), picks(DEV)
 
 	os.makedirs(OUT, exist_ok=True)
 	atlas.save(os.path.join(OUT, "icons.webp"), "WEBP", quality=88, method=6)
 	with open(os.path.join(OUT, "catalog.json"), "w") as f:
-		json.dump({"icon": ICON, "cols": ATLAS_COLS, "popular": top, "apps": listed}, f, ensure_ascii=False, separators=(",", ":"))
+		json.dump({"icon": ICON, "cols": ATLAS_COLS, "popular": top, "dev": dev, "apps": listed}, f, ensure_ascii=False, separators=(",", ":"))
 	print(f"store: {len(listed)} apps, {len(cells)} icons, {len(top)} popular", file=sys.stderr)
 
 

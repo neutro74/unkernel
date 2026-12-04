@@ -85,7 +85,8 @@ here="$guest/distro/debian"
 # A flavor (KW_DEBIAN_FLAVOR=DIR, guest/distro/veil): this image under another
 # name, with more packages, DIR/rootfs laid over it and another login shell.
 # DIR/flavor.sh sets image, flavor_packages, flavor_shell and flavor_host, and
-# may define flavor_stage, run after its files are laid over the tree.
+# may define flavor_stage, run after its files are laid over the tree, and
+# flavor_finish, run once every package is installed.
 image=debian flavor_packages= flavor_shell=/bin/bash flavor_host=unkernel
 [ -z "${KW_DEBIAN_FLAVOR:-}" ] || . "$KW_DEBIAN_FLAVOR/flavor.sh"
 
@@ -507,6 +508,22 @@ if [ -x "$stage/usr/bin/fc-cache" ]; then
 		[ ! -d "$stage/$d" ] || find "$stage/$d" -type d -exec touch -h -d "@$fc_epoch" {} +
 	done
 	hostns chroot "$stage" /usr/bin/fc-cache -s -f
+fi
+# The flavor's last word on the tree (its name in os-release, say), once
+# every package is in.
+! declare -F flavor_finish >/dev/null || flavor_finish
+# Python's bytecode: py3compile writes pycs checked against their source's
+# mtime, which mktree.py changes, so every module was stale and each Python
+# start compiled what it imported again (8.7 s for json, email, http.client
+# and asyncio, emulated). Unchecked-hash pycs are never compared with the
+# source; a package's upgrade writes its own again (py3compile).
+if [ -x "$stage/usr/bin/python3" ]; then
+	host_install || { echo "debian: Python's bytecode needs the host install's qemu-user and user namespaces" >&2; exit 1; }
+	py_dirs=$(cd "$stage" && for d in usr/lib/python3 usr/lib/python3.*; do [ -d "$d" ] && printf '/%s ' "$d"; done)
+	# Its workers (-j 0) share a semaphore in /dev/shm: a /dev of the namespace's own, gone with it.
+	# shellcheck disable=SC2016,SC2086
+	hostns sh -c 'mount -t tmpfs -o mode=755 tmpfs "$1/dev" && mkdir -m 1777 "$1/dev/shm" && root=$1 && shift && exec chroot "$root" /usr/bin/python3 -m compileall -q -f -j 0 --invalidation-mode unchecked-hash "$@"' sh "$stage" $py_dirs >/dev/null ||
+		{ echo "debian: compileall failed" >&2; exit 1; }
 fi
 distro_images "$image" "$stage" "$DEBIAN_TARBALL" "debian-$DEBIAN_VERSION" "${mktree_opts[@]}" "${user_owner[@]}"
 # apt in each final image takes the cache as it is: a new one would have

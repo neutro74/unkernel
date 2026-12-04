@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 neutro74
-// fastfetch's system-wide config: Veil's ghost and the details that matter.
+// fastfetch's system-wide config: VeilOS's ghost and the usual details.
 
 {
   "$schema": "https://github.com/fastfetch-cli/fastfetch/raw/dev/doc/json_schema.json",
@@ -8,25 +8,28 @@
     "type": "file",
     "source": "/usr/share/veil/logo.txt",
     "color": { "1": "white" },
-    "padding": { "top": 1, "left": 1, "right": 3 }
+    "padding": { "top": 1, "left": 2, "right": 4 }
   },
   "display": {
     "separator": "  ",
-    "color": { "keys": "white", "title": "white" }
+    "color": { "keys": "bright_cyan", "title": "bright_white" },
+    "key": { "width": 10 }
   },
   "modules": [
     "title",
-    { "type": "custom", "format": "\u001b[90mVeil Linux, running in your browser\u001b[0m" },
+    "separator",
+    { "type": "os", "key": "OS", "format": "{pretty-name} {version-id} {arch}" },
+    { "type": "kernel", "key": "Kernel", "format": "Linux {release}" },
+    { "type": "uptime", "key": "Uptime" },
+    { "type": "packages", "key": "Packages" },
+    { "type": "shell", "key": "Shell" },
+    { "type": "command", "key": "Desktop", "text": "if [ -n \"$WAYLAND_DISPLAY\" ]; then echo 'VeilOS Desktop'; else echo 'none (terminal)'; fi" },
+    { "type": "terminal", "key": "Terminal" },
+    { "type": "command", "key": "CPU", "text": "echo \"ARM64 ($(nproc) cores)\"" },
+    { "type": "memory", "key": "Memory" },
+    { "type": "disk", "key": "Disk", "folders": "/" },
+    { "type": "locale", "key": "Locale" },
     "break",
-    { "type": "os", "key": "System " },
-    { "type": "kernel", "key": "Kernel " },
-    { "type": "uptime", "key": "Uptime " },
-    { "type": "packages", "key": "Apps   " },
-    { "type": "shell", "key": "Shell  " },
-    { "type": "command", "key": "CPU    ", "text": "echo \"$(nproc) × arm64, emulated\"" },
-    { "type": "memory", "key": "Memory " },
-    { "type": "disk", "key": "Storage", "folders": "/" },
-    "break",
-    { "type": "colors", "symbol": "circle" }
+    { "type": "colors", "symbol": "block" }
   ]
 }
