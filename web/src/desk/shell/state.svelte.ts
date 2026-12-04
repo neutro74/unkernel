@@ -58,6 +58,8 @@ export type Sheet = "settings" | "store" | null;
 
 export const shell = $state({
 	kiosk: false,
+	/** The boot screen is up: the taskbar waits under it. */
+	booting: true,
 	/** A full-screen window has the focus: the dock steps aside. */
 	hidden: false,
 	dock: [] as DockItem[],

@@ -41,7 +41,7 @@
 </script>
 
 <!-- The taskbar never takes the keyboard from the window being typed in. -->
-<div class="bar" class:hidden={shell.hidden} class:left={prefs.taskbar === 'left'} onmousedown={(e) => e.preventDefault()} role="toolbar" tabindex="-1">
+<div class="bar" class:hidden={shell.hidden || shell.booting} class:left={prefs.taskbar === 'left'} onmousedown={(e) => e.preventDefault()} role="toolbar" tabindex="-1">
   <div class="main">
     <button class="item start" class:on={shell.launcher} data-toggle onclick={() => toggle('launcher')} use:tip={{ label: 'Start', keys: 'Alt' }}>
       <Ghost size={22} strokeWidth={1.8} />

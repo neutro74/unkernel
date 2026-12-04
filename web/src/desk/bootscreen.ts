@@ -5,6 +5,7 @@
 // started, the desktop not yet) goes by time, against how long the last boot here took (BOOT_KEY).
 import type { BootProgress } from "../sdk.ts";
 import { C, GHOST, font, wallpaper } from "./ui.ts";
+import { shell } from "./shell/state.svelte.ts";
 
 const BOOT_KEY = "veil-boot-ms";
 const MONO = (s: number) => `400 ${s}px "Geist Mono Variable", ui-monospace, monospace`;
@@ -80,7 +81,7 @@ export class BootScreen {
 	done(): void {
 		if (this.started && !this.failed) localStorage.setItem(BOOT_KEY, String(Math.round(performance.now() - this.started)));
 		this.target = 1;
-		setTimeout(() => { this.canvas.style.opacity = "0"; }, 180);
+		setTimeout(() => { this.canvas.style.opacity = "0"; shell.booting = false; }, 180);
 		setTimeout(() => { cancelAnimationFrame(this.raf); removeEventListener("resize", this.resize); this.canvas.remove(); }, 180 + FADE_MS + 50);
 	}
 

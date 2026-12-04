@@ -16,12 +16,6 @@ const BY_ID: Record<string, Node> = {
 	"veil-settings": L.Settings,
 };
 
-/** VeilOS's own apps' tiles: a colour each (top, bottom), the glyph white. */
-const TINT: Record<string, [string, string]> = {
-	"veil-store": ["#6b9bff", "#3d6be6"],
-	"veil-settings": ["#8a8f9c", "#5b606c"],
-};
-
 /** By a .desktop category, before the kind's (the first that matches). */
 const BY_TYPE: [string, Node][] = [
 	["WebBrowser", L.Globe], ["FileManager", L.Folder], ["TerminalEmulator", L.SquareTerminal], ["TextEditor", L.FilePen],
@@ -83,7 +77,7 @@ export function veilIconUrl(app: App | undefined, dark: boolean): string {
 	const key = `${app?.id ?? ""}|${dark}`;
 	let u = cache.get(key);
 	if (!u) {
-		u = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(tileSvg(glyphFor(app), dark, app ? TINT[app.id] : undefined))}`;
+		u = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(tileSvg(glyphFor(app), dark))}`;
 		cache.set(key, u);
 	}
 	return u;
